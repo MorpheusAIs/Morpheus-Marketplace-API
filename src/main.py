@@ -32,6 +32,7 @@ from src.core.cors_middleware import CredentialSafeCORSMiddleware
 from src.services.cache_service import cache_service
 from src.db.database import engine, get_db
 from src.core.direct_model_service import direct_model_service
+from src.core.status_page import StatusProbe, STATUS_PAGE_LINKS_CONFIG, serve_status_page
 from src.core.logging_config import configure_logging, get_core_logger, get_auth_logger
 
 # Configure structured logging
@@ -767,6 +768,30 @@ async def root():
             "swagger_ui": "/docs"
         }
     }
+
+async def _status_db_check():
+    await check_db_connection(engine)
+
+
+async def _status_cache_check():
+    return await cache_service.health_check()
+
+
+async def _status_model_count():
+    return len(await direct_model_service.get_model_mapping())
+
+
+# Readiness probe behind the status page; results are cached per process for a few seconds.
+status_probe = StatusProbe(_status_db_check, _status_cache_check, _status_model_count)
+
+
+@app.head("/index.html", include_in_schema=False)
+@app.get("/index.html", include_in_schema=True)
+async def status_page(request: Request):
+    """
+    Server-rendered status page. The response never depends on request input.
+    """
+    return await serve_status_page(status_probe, APP_VERSION, STATUS_PAGE_LINKS_CONFIG, request.method == "HEAD")
 
 @app.get("/health", include_in_schema=True)
 async def health_check():
@@ -1642,7 +1667,7 @@ def _build_full_openapi():
     # FastAPI auto-detects security from dependencies, but we need to ensure correct mapping
     for path_key, path_item in openapi_schema["paths"].items():
         # Skip certain endpoints that should remain unauthenticated
-        if path_key in ["/", "/health", "/docs", "/api-docs", "/cors-check"] or path_key.startswith("/docs/") or path_key.startswith("/exchange-token") or path_key.startswith(f"{settings.API_V1_STR}/webhooks"):
+        if path_key in ["/", "/index.html", "/health", "/docs", "/api-docs", "/cors-check"] or path_key.startswith("/docs/") or path_key.startswith("/exchange-token") or path_key.startswith(f"{settings.API_V1_STR}/webhooks"):
             continue
         
         # Determine security based on path patterns (matching actual implementation)
