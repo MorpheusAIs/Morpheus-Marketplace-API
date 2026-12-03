@@ -223,6 +223,9 @@ jobs:
       - Generate-Tag
       - Test-API
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -864,6 +867,8 @@ jobs:
       - Generate-Tag
       - Deploy-to-ECS
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Clone repository
         uses: actions/checkout@v4
