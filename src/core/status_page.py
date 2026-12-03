@@ -51,29 +51,35 @@ def parse_status_page_links(raw: str | None) -> List[str]:
     """
     Parse the STATUS_PAGE_LINKS environment variable.
 
-    Returns a list of exactly 5 URLs (may contain empty strings).
-    None or empty ``raw`` yields the default production list.
+    Returns a list of exactly 5 HTTPS URLs.
+    None or empty/whitespace-only ``raw`` yields the default production list.
+
+    Raises ValueError if the input does not conform to the expected format.
     """
-    if not raw:
+    if raw is None or raw.strip() == '':
         return list(_DEFAULT_LINKS)
 
-    parts = raw.split(",")
-    # pad / truncate to 5
-    if len(parts) > 5:
-        parts = parts[:5]
-    else:
-        parts = parts + [""] * (5 - len(parts))
+    parts = raw.split(',')
+    if len(parts) != 5:
+        raise ValueError("STATUS_PAGE_LINKS must contain exactly 5 comma-separated URLs")
 
-    result = []
     for part in parts:
-        part = part.strip()
-        # valid: starts with http:// or https:// and has no whitespace or dangerous chars
-        if (part.startswith("https://") or part.startswith("http://")) and \
-                not any(c in part for c in " \t'\"<>"):
-            result.append(part)
-        else:
-            result.append("")
-    return result
+        if not part:
+            raise ValueError("STATUS_PAGE_LINKS URLs must not be empty")
+        if not part.startswith("https://"):
+            raise ValueError("STATUS_PAGE_LINKS URLs must start with https://")
+        # Check for disallowed characters
+        for ch in part:
+            if ch in (" ", "\t", "\n", "\r", "\f", "\v", "'", '"', '<', '>', '\\'):
+                raise ValueError("STATUS_PAGE_LINKS URLs contain invalid characters")
+            if ord(ch) < 32 or ord(ch) == 127:
+                raise ValueError("STATUS_PAGE_LINKS URLs contain invalid characters")
+        # Check non-empty host
+        rest = part[8:]  # after "https://"
+        if not rest or rest.startswith('/') or rest.startswith('?') or rest.startswith('#'):
+            raise ValueError("STATUS_PAGE_LINKS URLs must have a non-empty host")
+
+    return parts
 
 # ---------------------------------------------------------------------------
 # HTML rendering
@@ -138,7 +144,7 @@ def render_status_page(
         count_escaped = esc(str(model_count), quote=True)
         model_item = (
             f'<div class="meta-item"><dt>Models</dt>'
-            f'<dd class="mono">{count_escaped}</dd></div>'
+            f'<dd class="mono">{count_escaped}</dd></div>\n'
         )
 
     # actions: button + list of links
@@ -186,13 +192,13 @@ def render_status_page(
         f"<p class=\"lede\">{lede}</p>\n"
         '<dl class="meta">\n'
         f"{version_item}\n"
-        f"{model_item}\n"
+        f"{model_item}"
         "</dl>\n"
         f"{actions}\n"
         "</div>\n"
         "</main>\n"
-        "</body>\n"
-        "</html>"
+        "</body>\n\n"
+        "</html>\n"
     )
 
 # ---------------------------------------------------------------------------

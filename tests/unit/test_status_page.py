@@ -67,39 +67,128 @@ class TestParseLinks:
     def test_default_when_empty(self):
         assert parse_status_page_links("") == _DEFAULT_LINKS
 
-    def test_dev_example_with_empty_slots(self):
-        raw = "https://app.dev.mor.org,,https://active.dev.mor.org,,https://dev.mor.org"
+    def test_default_when_whitespace(self):
+        assert parse_status_page_links("   \t  ") == _DEFAULT_LINKS
+
+    def test_valid_five_urls(self):
+        raw = "https://a.org,https://b.org,https://c.org,https://d.org,https://e.org"
         expected = [
-            "https://app.dev.mor.org",
-            "",
-            "https://active.dev.mor.org",
-            "",
-            "https://dev.mor.org",
+            "https://a.org",
+            "https://b.org",
+            "https://c.org",
+            "https://d.org",
+            "https://e.org"
         ]
         assert parse_status_page_links(raw) == expected
 
-    def test_invalid_slots_dropped(self):
-        raw = "https://good.org, javascript:alert, http://bad.org, https://ok.org, https://another.org, extra"
-        links = parse_status_page_links(raw)
-        assert len(links) == 5
-        assert links[0] == "https://good.org"
-        assert links[1] == ""          # javascript:…
-        assert links[2] == "http://bad.org"   # http:// accepted
-        assert links[3] == "https://ok.org"
-        assert links[4] == "https://another.org"
+    def test_valid_dev_example(self):
+        raw = (
+            "https://app.dev.mor.org,"
+            "https://active.dev.mor.org,"
+            "https://dev.mor.org,"
+            "https://foo.org,"
+            "https://bar.org"
+        )
+        result = parse_status_page_links(raw)
+        assert len(result) == 5
+        assert all(u.startswith("https://") for u in result)
 
-    def test_too_few_slots_pads_with_empty(self):
-        links = parse_status_page_links("https://a.org,https://b.org")
-        assert links == ["https://a.org", "https://b.org", "", "", ""]
+    def test_four_slots_raises(self):
+        raw = "https://a.org,https://b.org,https://c.org,https://d.org"
+        with pytest.raises(ValueError) as excinfo:
+            parse_status_page_links(raw)
+        assert "5" in str(excinfo.value)
 
-    def test_slots_with_whitespace_or_quotes_dropped(self):
-        raw = "https://good.org, https://ba\td.org, 'https://quoted.org', https://ok.org, https://last.org"
-        links = parse_status_page_links(raw)
-        assert links[0] == "https://good.org"
-        assert links[1] == ""    # whitespace in part (tab)
-        assert links[2] == ""    # single quote
-        assert links[3] == "https://ok.org"
-        assert links[4] == "https://last.org"
+    def test_six_slots_raises(self):
+        raw = "https://a.org,https://b.org,https://c.org,https://d.org,https://e.org,https://f.org"
+        with pytest.raises(ValueError) as excinfo:
+            parse_status_page_links(raw)
+        assert "5" in str(excinfo.value)
+
+    def test_empty_slot_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a.org,,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_http_rejected(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "http://a.org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_non_https_rejected(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "ftp://a.org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_space_in_url_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a .org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_tab_in_url_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a\t.org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_quote_in_url_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a'org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_angle_bracket_in_url_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a<org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_backslash_in_url_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a\\\\org,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_control_char_in_url_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://a\norg,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_empty_host_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https://,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_no_host_path_only_raises(self):
+        with pytest.raises(ValueError):
+            parse_status_page_links(
+                "https:///path,https://b.org,https://c.org,https://d.org,https://e.org"
+            )
+
+    def test_error_message_no_raw(self):
+        raw = "https://bad.org"
+        try:
+            parse_status_page_links(raw)
+        except ValueError as e:
+            msg = str(e)
+            assert "https://bad.org" not in msg
+        else:
+            pytest.fail("Expected ValueError")
+
+    def test_error_message_no_raw_count(self):
+        raw = "https://a.org,https://b.org"
+        try:
+            parse_status_page_links(raw)
+        except ValueError as e:
+            assert raw not in str(e)
+        else:
+            pytest.fail("Expected ValueError")
 
 
 # =========================== render_status_page =============================
