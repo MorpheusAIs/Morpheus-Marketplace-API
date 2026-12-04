@@ -1,17 +1,15 @@
 """
 Coinbase webhook endpoint for receiving payment events.
 
-Supports both:
-- NEW: Payment Link API webhooks (payment_link.payment.success/failed/expired,
+Handles Coinbase Business webhooks:
+- Payment Link API webhooks (payment_link.payment.success/failed/expired,
        checkout.payment.success/failed/expired, checkout.refund.*)
        Signature: X-Webhook-Signature or X-Hook0-Signature header
          (t=timestamp,h=headers,v1=hmac)
        Docs: https://docs.cdp.coinbase.com/coinbase-business/payment-link-apis/webhooks
        Only the first present header is used. If verification fails, the other is never tried.
 
-- LEGACY: Commerce Charge API webhooks (charge:confirmed, etc.)
-          Signature: X-CC-Webhook-Signature header (HMAC-SHA256 of body)
-          Will be removed after migration is complete.
+Requests without one of those headers are rejected with 400.
 """
 import hmac
 import hashlib
@@ -60,16 +58,14 @@ def _select_signature_header(request: Request) -> Optional[Tuple[str, str]]:
 
 def _detect_webhook_format(request: Request) -> str:
     """
-    Detect whether the incoming webhook uses the new Payment Link format
-    or legacy Commerce Charge format based on the signature header.
+    Detect the webhook format from the signature header.
 
     Returns:
-        "payment_link" or "legacy_commerce"
+        "payment_link" when X-Webhook-Signature or X-Hook0-Signature is present,
+        otherwise "unknown"
     """
     if _select_signature_header(request) is not None:
         return "payment_link"
-    if request.headers.get("x-cc-webhook-signature"):
-        return "legacy_commerce"
     return "unknown"
 
 
@@ -206,66 +202,6 @@ async def verify_payment_link_signature(
         )
 
 
-async def verify_legacy_commerce_signature(
-    request: Request, body_bytes: bytes
-) -> None:
-    """
-    Verify the legacy Commerce Charge API webhook signature (X-CC-Webhook-Signature).
-
-    DEPRECATED: This will be removed after migration to Payment Link API is complete.
-
-    Raises:
-        HTTPException: If verification fails
-    """
-    if not settings.COINBASE_COMMERCE_WEBHOOK_SECRET:
-        logger.error(
-            "Legacy Commerce webhook received but COINBASE_COMMERCE_WEBHOOK_SECRET not configured",
-            event_type="coinbase_legacy_webhook_not_configured",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Coinbase Commerce webhook not configured",
-        )
-
-    sig_header = request.headers.get("x-cc-webhook-signature")
-    if not sig_header:
-        logger.warning(
-            "Legacy Commerce webhook missing signature header",
-            event_type="coinbase_legacy_webhook_missing_signature",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Missing X-CC-Webhook-Signature header",
-        )
-
-    try:
-        signature = hmac.new(
-            settings.COINBASE_COMMERCE_WEBHOOK_SECRET.encode("utf-8"),
-            body_bytes,
-            digestmod=hashlib.sha256,
-        ).hexdigest()
-    except Exception as e:
-        logger.error(
-            "Error computing legacy Commerce signature",
-            error=str(e),
-            event_type="coinbase_legacy_webhook_verification_error",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Signature verification error",
-        )
-
-    if not hmac.compare_digest(signature, sig_header):
-        logger.warning(
-            "Legacy Commerce webhook signature verification failed",
-            event_type="coinbase_legacy_webhook_invalid_signature",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid signature",
-        )
-
-
 # === Payment Link API Webhook Handler (New) ===
 
 
@@ -393,82 +329,6 @@ async def _handle_payment_link_webhook(
     return {"received": True}
 
 
-# === Legacy Commerce Webhook Handler ===
-
-
-async def _handle_legacy_commerce_webhook(
-    payload: dict,
-    db: AsyncSession,
-) -> dict:
-    """
-    Handle a legacy Commerce Charge API webhook event.
-
-    DEPRECATED: Will be removed after migration to Payment Link API is complete.
-
-    Legacy payloads wrap events:
-        { "id": "delivery-id", "event": { "id": "...", "type": "charge:confirmed", "data": {...} } }
-    """
-    event = payload.get("event")
-    if not event or not isinstance(event, dict):
-        logger.warning(
-            "Invalid legacy Commerce webhook payload (missing 'event' key)",
-            payload_keys=list(payload.keys()) if isinstance(payload, dict) else None,
-            event_type="coinbase_legacy_webhook_invalid_format",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid event format: missing 'event' key",
-        )
-
-    event_id = event.get("id")
-    event_type = event.get("type")
-
-    if not event_id or not event_type:
-        logger.warning(
-            "Invalid legacy Commerce event format (missing id or type)",
-            event_keys=list(event.keys()),
-            event_type="coinbase_legacy_webhook_invalid_format",
-        )
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid event format: missing id or type",
-        )
-
-    logger.info(
-        "Received legacy Commerce webhook event (consider migrating to Payment Link API)",
-        coinbase_event_id=event_id,
-        coinbase_event_type=event_type,
-    )
-
-    event_data = event.get("data", {})
-
-    if event_type == coinbase_webhook_service.EVENT_TYPE_CHARGE_CONFIRMED:
-        success, message = await coinbase_webhook_service.handle_charge_confirmed(
-            db=db,
-            event_data=event_data,
-            event_id=event_id,
-            event_type=event_type,
-        )
-        if not success:
-            logger.error(
-                "Failed to process charge:confirmed",
-                coinbase_event_id=event_id,
-                error=message,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-                detail=f"Failed to process event: {message}",
-            )
-    else:
-        logger.info(
-            "Received unhandled legacy Commerce event type",
-            coinbase_event_id=event_id,
-            coinbase_event_type=event_type,
-        )
-
-    return {"received": True}
-
-
 # === HEAD Endpoint for Subscription URL Check ===
 
 
@@ -494,20 +354,14 @@ async def handle_coinbase_webhook(
     """
     Handle incoming Coinbase webhook events.
 
-    Supports both Payment Link API (new) and legacy Commerce Charge API formats.
-    Auto-detects the format based on the signature header:
-    - X-Webhook-Signature or X-Hook0-Signature → Payment Link API
-      (payment_link.payment.*, checkout.payment.*, checkout.refund.*)
-    - X-CC-Webhook-Signature → Legacy Commerce (charge:*)
+    Verifies X-Webhook-Signature or X-Hook0-Signature (Payment Link / Checkouts
+    format). Requests without either header are rejected with 400.
 
-    Payment Link event types:
+    Event types:
     - payment_link.payment.success / checkout.payment.success: Payment completed successfully
     - payment_link.payment.failed / checkout.payment.failed: Payment failed
     - payment_link.payment.expired / checkout.payment.expired: Payment link expired
     - checkout.refund.*: Refund events (acknowledged, no ledger change)
-
-    Legacy event types (deprecated):
-    - charge:confirmed: Payment confirmed
     """
     # Read body once for verification and parsing
     try:
@@ -528,11 +382,9 @@ async def handle_coinbase_webhook(
 
     if webhook_format == "payment_link":
         await verify_payment_link_signature(request, body_bytes)
-    elif webhook_format == "legacy_commerce":
-        await verify_legacy_commerce_signature(request, body_bytes)
     else:
         logger.warning(
-            "Coinbase webhook missing both X-Webhook-Signature/X-Hook0-Signature and X-CC-Webhook-Signature headers",
+            "Coinbase webhook missing X-Webhook-Signature/X-Hook0-Signature header",
             event_type="coinbase_webhook_no_signature",
         )
         raise HTTPException(
@@ -556,10 +408,7 @@ async def handle_coinbase_webhook(
 
     # Route to the appropriate handler
     try:
-        if webhook_format == "payment_link":
-            return await _handle_payment_link_webhook(payload, db)
-        else:
-            return await _handle_legacy_commerce_webhook(payload, db)
+        return await _handle_payment_link_webhook(payload, db)
 
     except HTTPException:
         raise
