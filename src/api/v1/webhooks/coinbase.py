@@ -185,6 +185,12 @@ async def verify_payment_link_signature(
                 detail="Invalid signature",
             )
 
+        logger.info(
+            "Coinbase Payment Link webhook signature verified",
+            event_type="coinbase_pl_webhook_signature_verified",
+            signature_header=sig_header_name,
+        )
+
     except HTTPException:
         raise
     except Exception as e:
