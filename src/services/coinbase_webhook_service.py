@@ -1,9 +1,9 @@
 """
 Coinbase webhook service for processing payment events.
 
-Supports both:
-- NEW: Payment Link API events (payment_link.payment.success/failed/expired)
-- LEGACY: Commerce Charge API events (charge:confirmed, etc.)
+Supports:
+- Payment Link API events (payment_link.payment.success/failed/expired)
+- Checkouts API events (checkout.payment.success/failed/expired)
 
 Docs: https://docs.cdp.coinbase.com/coinbase-business/payment-link-apis/webhooks
 Migration: https://docs.cdp.coinbase.com/coinbase-business/payment-link-apis/migrate/overview
@@ -12,6 +12,7 @@ from typing import Optional, Tuple, Dict, Any
 from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.exc import IntegrityError
 
 from src.db.models import CreditLedger, LedgerStatus, LedgerEntryType, User
 from src.crud import credits as credits_crud
@@ -37,12 +38,10 @@ class CoinbaseWebhookService:
     EVENT_TYPE_PL_PAYMENT_FAILED = "payment_link.payment.failed"
     EVENT_TYPE_PL_PAYMENT_EXPIRED = "payment_link.payment.expired"
 
-    # ── Legacy Commerce Charge API Event Types (Deprecated) ──────────────
-    EVENT_TYPE_CHARGE_CONFIRMED = "charge:confirmed"
-    EVENT_TYPE_CHARGE_FAILED = "charge:failed"
-    EVENT_TYPE_CHARGE_DELAYED = "charge:delayed"
-    EVENT_TYPE_CHARGE_PENDING = "charge:pending"
-    EVENT_TYPE_CHARGE_RESOLVED = "charge:resolved"
+    # ── Checkouts API Event Types (New) ────────────────────────────────
+    EVENT_TYPE_CO_PAYMENT_SUCCESS = "checkout.payment.success"
+    EVENT_TYPE_CO_PAYMENT_FAILED = "checkout.payment.failed"
+    EVENT_TYPE_CO_PAYMENT_EXPIRED = "checkout.payment.expired"
 
     # Currencies treated as USD-equivalent for crediting purposes
     # USDC is a stablecoin pegged 1:1 to USD
@@ -158,14 +157,19 @@ class CoinbaseWebhookService:
         transaction_id: str,
         payment_metadata: Dict[str, Any],
         description: str,
+        idempotency_key: Optional[str] = None,
     ) -> CreditLedger:
         """
         Create a purchase ledger entry and update balance atomically.
 
+        Args:
+            idempotency_key: Optional override for the generated key.
+
         Returns:
             Created ledger entry
         """
-        idempotency_key = self._get_idempotency_key(event_id, event_type)
+        if idempotency_key is None:
+            idempotency_key = self._get_idempotency_key(event_id, event_type)
 
         entry = await credits_crud.create_ledger_entry(
             db=db,
@@ -194,6 +198,84 @@ class CoinbaseWebhookService:
         await db.refresh(entry)
 
         return entry
+
+    def _get_payment_success_key(self, resource_id: str) -> str:
+        """
+        Generate a shared idempotency key for payment success events.
+        Used by both Payment Link and Checkouts success handlers.
+
+        Args:
+            resource_id: Coinbase payment link or checkout ID
+
+        Returns:
+            Shared idempotency key
+        """
+        return f"coinbase:{resource_id}:payment.success"
+
+    async def _check_payment_success_duplicate(
+        self,
+        db: AsyncSession,
+        resource_id: str,
+        log_context: Dict[str, Any],
+    ) -> Optional[CreditLedger]:
+        """
+        Check for duplicate payment success events across both Checkouts
+        and Payment Link APIs using a unified strategy.
+
+        Priority:
+        1. Shared idempotency key (coinbase:{resource_id}:payment.success)
+        2. Legacy idempotency keys (specific to event type)
+        3. External transaction ID
+
+        Returns:
+            Existing ledger entry if duplicate, None otherwise
+        """
+        # 1. Shared idempotency key
+        shared_key = self._get_payment_success_key(resource_id)
+        existing = await credits_crud.get_ledger_entry_by_idempotency_key(
+            db, shared_key
+        )
+        if existing:
+            logger.info(
+                "Coinbase payment success already processed (shared_key)",
+                check="shared_key",
+                ledger_entry_id=str(existing.id),
+                **log_context,
+            )
+            return existing
+
+        # 2. Legacy idempotency keys
+        legacy_keys = [
+            self._get_idempotency_key(resource_id, self.EVENT_TYPE_PL_PAYMENT_SUCCESS),
+            self._get_idempotency_key(resource_id, self.EVENT_TYPE_CO_PAYMENT_SUCCESS),
+        ]
+        for legacy_key in legacy_keys:
+            existing = await credits_crud.get_ledger_entry_by_idempotency_key(
+                db, legacy_key
+            )
+            if existing:
+                logger.info(
+                    "Coinbase payment success already processed (legacy_key)",
+                    check="legacy_key",
+                    ledger_entry_id=str(existing.id),
+                    **log_context,
+                )
+                return existing
+
+        # 3. External transaction ID
+        existing = await credits_crud.get_ledger_entry_by_external_transaction(
+            db, resource_id, payment_source=self.SOURCE_NAME
+        )
+        if existing:
+            logger.info(
+                "Coinbase payment success already processed (transaction_id)",
+                check="transaction_id",
+                ledger_entry_id=str(existing.id),
+                **log_context,
+            )
+            return existing
+
+        return None
 
     # =====================================================================
     #  Payment Link API Event Handlers (New)
@@ -269,9 +351,10 @@ class CoinbaseWebhookService:
         self,
         db: AsyncSession,
         payload: Dict[str, Any],
+        event_type: str = EVENT_TYPE_PL_PAYMENT_SUCCESS,
     ) -> Tuple[bool, str]:
         """
-        Handle payment_link.payment.success - payment completed.
+        Handle payment_link.payment.success or checkout.payment.success.
 
         Payment Link success payload (flat structure):
             {
@@ -290,20 +373,25 @@ class CoinbaseWebhookService:
                 "createdAt": "...",
                 "updatedAt": "..."
             }
+
+        Checkout success payload:
+            {
+                "id": "69163c762331ed43dc64a6ef",
+                "eventType": "checkout.payment.success",
+                ...
+            }
         """
-        payment_link_id = payload.get("id")
-        event_type = self.EVENT_TYPE_PL_PAYMENT_SUCCESS
+        resource_id = payload.get("id")
+        is_checkout = event_type == self.EVENT_TYPE_CO_PAYMENT_SUCCESS
 
         log_context = {
-            "coinbase_payment_link_id": payment_link_id,
-            "coinbase_network": payload.get("network"),
-            "coinbase_currency": payload.get("currency"),
+            "coinbase_payment_link_id": resource_id,
+            "coinbase_event_type": event_type,
         }
 
-        # Idempotency check - use payment_link_id as both event and transaction ID
-        # (Payment Link IDs are unique 24-char hex strings)
-        existing = await self._check_idempotency(
-            db, payment_link_id, event_type, payment_link_id, log_context
+        # Idempotency check - unified across Payment Link and Checkouts
+        existing = await self._check_payment_success_duplicate(
+            db, resource_id, log_context
         )
         if existing:
             return True, "Already processed"
@@ -324,7 +412,7 @@ class CoinbaseWebhookService:
         # Build payment metadata for audit trail
         settlement = payload.get("settlement") or {}
         payment_metadata = {
-            "payment_link_id": payment_link_id,
+            "payment_link_id": resource_id,
             "url": payload.get("url"),
             "network": payload.get("network"),
             "address": payload.get("address"),
@@ -338,29 +426,54 @@ class CoinbaseWebhookService:
             "created_at": payload.get("createdAt"),
             "updated_at": payload.get("updatedAt"),
             "expires_at": payload.get("expiresAt"),
-            "type": "payment_link",
+            "type": "checkout" if is_checkout else "payment_link",
         }
+        if is_checkout:
+            payment_metadata["checkout_id"] = resource_id
 
-        # Create entry and update balance
-        entry = await self._create_purchase_entry(
-            db=db,
-            user_id=user.id,
-            amount_usd=amount_usd,
-            event_id=payment_link_id,
-            event_type=event_type,
-            transaction_id=payment_link_id,
-            payment_metadata=payment_metadata,
-            description=f"Coinbase Payment Link - {payload.get('currency', 'USDC')} on {payload.get('network', 'base')}",
+        description = (
+            f"Coinbase Checkout - {payload.get('currency', 'USDC')} on {payload.get('network', 'base')}"
+            if is_checkout
+            else f"Coinbase Payment Link - {payload.get('currency', 'USDC')} on {payload.get('network', 'base')}"
         )
 
+        # Create entry and update balance atomically
+        try:
+            entry = await self._create_purchase_entry(
+                db=db,
+                user_id=user.id,
+                amount_usd=amount_usd,
+                event_id=resource_id,
+                event_type=event_type,
+                transaction_id=resource_id,
+                payment_metadata=payment_metadata,
+                description=description,
+                idempotency_key=self._get_payment_success_key(resource_id),
+            )
+        except IntegrityError as e:
+            await db.rollback()
+            existing = await self._check_payment_success_duplicate(
+                db, resource_id, log_context
+            )
+            if existing:
+                logger.info(
+                    "Coinbase payment already processed (concurrent insert)",
+                    **log_context,
+                )
+                return True, "Already processed"
+            logger.error(
+                "Integrity error processing Coinbase payment (no existing entry)",
+                error_type=type(e).__name__,
+                **log_context,
+            )
+            return False, "Integrity error processing payment"
+
         logger.info(
-            "Processed Coinbase Payment Link success",
+            "Processed Coinbase payment success",
             event_type=event_type,
             user_id=user.id,
             amount_usd=str(amount_usd),
             ledger_entry_id=str(entry.id),
-            coinbase_network=payload.get("network"),
-            coinbase_settlement_net=settlement.get("netAmount"),
             **log_context,
         )
 
@@ -370,11 +483,17 @@ class CoinbaseWebhookService:
         self,
         db: AsyncSession,
         payload: Dict[str, Any],
+        event_type: str = EVENT_TYPE_PL_PAYMENT_FAILED,
     ) -> Tuple[bool, str]:
         """
-        Handle payment_link.payment.failed - payment attempt failed.
+        Handle payment_link.payment.failed or checkout.payment.failed.
 
         No credits are added. This is logged for monitoring/alerting purposes.
+
+        Args:
+            db: Database session
+            payload: Webhook payload
+            event_type: Event type string (default: payment_link.payment.failed)
         """
         payment_link_id = payload.get("id")
         metadata = payload.get("metadata") or {}
@@ -386,6 +505,7 @@ class CoinbaseWebhookService:
             coinbase_currency=payload.get("currency"),
             coinbase_network=payload.get("network"),
             coinbase_status=payload.get("status"),
+            coinbase_event_type=event_type,
             metadata_user_id=metadata.get("user_id"),
         )
 
@@ -395,11 +515,17 @@ class CoinbaseWebhookService:
         self,
         db: AsyncSession,
         payload: Dict[str, Any],
+        event_type: str = EVENT_TYPE_PL_PAYMENT_EXPIRED,
     ) -> Tuple[bool, str]:
         """
-        Handle payment_link.payment.expired - payment link expired without payment.
+        Handle payment_link.payment.expired or checkout.payment.expired.
 
         No credits are added. This is logged for monitoring/alerting purposes.
+
+        Args:
+            db: Database session
+            payload: Webhook payload
+            event_type: Event type string (default: payment_link.payment.expired)
         """
         payment_link_id = payload.get("id")
         metadata = payload.get("metadata") or {}
@@ -410,137 +536,32 @@ class CoinbaseWebhookService:
             coinbase_amount=payload.get("amount"),
             coinbase_currency=payload.get("currency"),
             coinbase_expires_at=payload.get("expiresAt"),
+            coinbase_event_type=event_type,
             metadata_user_id=metadata.get("user_id"),
         )
 
         return True, "Expired payment logged"
 
-    # =====================================================================
-    #  Legacy Commerce Charge API Handlers (Deprecated)
-    # =====================================================================
-
-    @staticmethod
-    def _validate_legacy_charge_amount(
-        pricing: Dict[str, Any],
-        log_context: Dict[str, Any],
-    ) -> Tuple[Optional[Decimal], Optional[str]]:
-        """
-        Validate and extract USD amount from legacy charge pricing data.
-
-        DEPRECATED: Will be removed after migration.
-        """
-        local_pricing = pricing.get("local") or {}
-        currency = local_pricing.get("currency")
-        amount_str = local_pricing.get("amount")
-
-        if not currency:
-            logger.error(
-                "Missing currency information in legacy Coinbase charge",
-                **log_context,
-            )
-            return None, "Missing currency information"
-
-        if currency != "USD":
-            logger.error(
-                f"Unsupported currency: {currency} (only USD accepted)",
-                currency=currency,
-                **log_context,
-            )
-            return None, f"Unsupported currency: {currency}"
-
-        if not amount_str:
-            return None, "Missing amount information"
-
-        try:
-            amount_usd = Decimal(amount_str)
-        except Exception as e:
-            logger.error(
-                "Invalid amount format",
-                amount_str=amount_str,
-                error=str(e),
-                **log_context,
-            )
-            return None, "Invalid amount format"
-
-        if amount_usd <= 0:
-            logger.warning(
-                "Invalid payment amount (zero or negative)",
-                amount_usd=str(amount_usd),
-                **log_context,
-            )
-            return None, "Invalid payment amount"
-
-        return amount_usd, None
-
-    async def handle_charge_confirmed(
+    async def handle_refund_event(
         self,
         db: AsyncSession,
-        event_data: Dict[str, Any],
-        event_id: str,
+        payload: Dict[str, Any],
         event_type: str,
     ) -> Tuple[bool, str]:
         """
-        Handle a legacy charge:confirmed event (payment received).
+        Handle a refund event from Coinbase.
 
-        DEPRECATED: Will be removed after migration to Payment Link API.
+        Refunds are not automatically processed as ledger changes;
+        they require manual intervention and adjustment.
         """
-        charge_code = event_data.get("code")
-        charge_id = event_data.get("id")
-        transaction_id = charge_code
-
-        log_context = {
-            "coinbase_charge_code": charge_code,
-            "coinbase_charge_id": charge_id,
-        }
-
-        existing = await self._check_idempotency(
-            db, event_id, event_type, transaction_id, log_context
+        logger.warning(
+            "Coinbase refund event received; no ledger change (manual adjustment required)",
+            coinbase_event_type=event_type,
+            coinbase_resource_id=payload.get("id"),
+            coinbase_amount=payload.get("amount"),
+            coinbase_currency=payload.get("currency"),
         )
-        if existing:
-            return True, "Already processed"
-
-        metadata = event_data.get("metadata") or {}
-        user, error = await self._get_user_from_metadata(
-            db, metadata, log_context=log_context
-        )
-        if error:
-            return False, error
-
-        pricing = event_data.get("pricing") or {}
-        amount_usd, error = self._validate_legacy_charge_amount(pricing, log_context)
-        if error:
-            return False, error
-
-        payment_metadata = {
-            "charge_id": charge_id,
-            "charge_code": charge_code,
-            "hosted_url": event_data.get("hosted_url"),
-            "created_at": event_data.get("created_at"),
-            "payments": event_data.get("payments", []),
-            "type": "charge",
-        }
-
-        entry = await self._create_purchase_entry(
-            db=db,
-            user_id=user.id,
-            amount_usd=amount_usd,
-            event_id=event_id,
-            event_type=event_type,
-            transaction_id=transaction_id,
-            payment_metadata=payment_metadata,
-            description="Coinbase payment - Charge Confirmed (Legacy)",
-        )
-
-        logger.info(
-            "Processed legacy Coinbase charge:confirmed",
-            event_type=self.EVENT_TYPE_CHARGE_CONFIRMED,
-            user_id=user.id,
-            amount_usd=str(amount_usd),
-            ledger_entry_id=str(entry.id),
-            **log_context,
-        )
-
-        return True, "Credits added successfully"
+        return True, "Refund event acknowledged"
 
 
 # Singleton instance

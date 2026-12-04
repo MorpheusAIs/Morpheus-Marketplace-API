@@ -28,14 +28,6 @@
 | `CDP_SANDBOX` | `true` for sandbox (no real transactions), `false` for production | Per environment |
 | `COINBASE_PAYMENT_LINK_WEBHOOK_SECRET` | From webhook subscription metadata | All environments |
 
-### Variables to Keep (Legacy - Transition Period)
-
-| Variable | Reason |
-|---|---|
-| `COINBASE_COMMERCE_WEBHOOK_SECRET` | Legacy Commerce API — **kept during transition period** for backward compatibility |
-
-> **Note:** Legacy Commerce variables will be removed after migration is confirmed complete and all in-flight Commerce charges have settled.
-
 ---
 
 ## 3. Webhook Configuration
@@ -56,10 +48,9 @@
 - Format: `t=<timestamp>,h=<header_names>,v1=<hmac_sha256>`
 - Replay protection: Rejects events older than 5 minutes
 
-### Old Format (still supported during transition)
-- Header: `X-CC-Webhook-Signature` — legacy Commerce format
-- The webhook endpoint auto-detects the format based on which signature header is present
-- Both formats are supported simultaneously via `_detect_webhook_format()`
+### Commerce format (removed)
+- `X-CC-Webhook-Signature` (Commerce charge webhooks) is no longer accepted
+- A request without `X-Webhook-Signature` or `X-Hook0-Signature` is rejected with 400
 
 ---
 
@@ -205,23 +196,21 @@ The `metadata` field on the payment link is used to pass the user identifier thr
 
 ---
 
-## 9. Transition Architecture (Dual Webhook Support)
-
-During the transition period, the system supports **both** Commerce and Payment Link webhooks simultaneously:
+## 9. Webhook Architecture
 
 ```
 POST /api/v1/webhooks/coinbase
-    ├── X-Hook0-Signature header present  → Payment Link handler (new)
-    └── X-CC-Webhook-Signature header present → Legacy Commerce handler (deprecated)
+    ├── X-Webhook-Signature or X-Hook0-Signature present → Payment Link / Checkouts handler
+    └── neither present → 400
 ```
 
 ### Files involved:
-- `src/api/v1/webhooks/coinbase.py` — Dual-format webhook endpoint with auto-detection
-- `src/services/coinbase_webhook_service.py` — Event handlers for both formats
+- `src/api/v1/webhooks/coinbase.py` — Webhook endpoint (Payment Link / Checkouts format)
+- `src/services/coinbase_webhook_service.py` — Event handlers
 - `src/api/v1/billing/coinbase.py` — New Payment Link CRUD endpoints (user-facing)
-- `src/services/coinbase_payment_link_service.py` — Payment Link API client
+- `src/services/coinbase_checkouts_service.py` — Checkouts API client (renamed from `coinbase_payment_link_service.py`)
 - `src/services/coinbase_auth.py` — CDP JWT auth for API calls
-- `src/core/config.py` — Both `COINBASE_COMMERCE_WEBHOOK_SECRET` and `COINBASE_PAYMENT_LINK_WEBHOOK_SECRET`
+- `src/core/config.py` — `COINBASE_PAYMENT_LINK_WEBHOOK_SECRET`
 
 ---
 
@@ -236,10 +225,9 @@ POST /api/v1/webhooks/coinbase
 ### Pre-deployment
 - [ ] Verify JWT signing works with test CDP key
 - [ ] Create a test payment link via `POST /api/v1/billing/coinbase/payment-links`
-- [ ] Verify webhook signature verification with test payload (both formats)
+- [ ] Verify webhook signature verification with test payload
 - [ ] Test idempotency (same webhook delivered twice)
 - [ ] Test expired/failed webhook handling
-- [ ] Verify legacy Commerce webhooks still work during transition
 
 ### Post-deployment
 - [ ] Create a real payment link and complete payment
@@ -257,21 +245,18 @@ Coinbase provides a [Postman collection](https://docs.cdp.coinbase.com/coinbase-
 
 If issues are discovered after deployment:
 
-1. The webhook endpoint supports both `X-Hook0-Signature` and `X-CC-Webhook-Signature` — legacy Commerce continues to work without code changes
-2. CDP API key credentials coexist with Commerce API keys during transition
-3. Both `COINBASE_COMMERCE_WEBHOOK_SECRET` and `COINBASE_PAYMENT_LINK_WEBHOOK_SECRET` can be set simultaneously
+1. Revert to the previous image; the Commerce charge path is removed in code, so restoring it means redeploying the earlier release
+2. CDP API key credentials are independent of the removed Commerce settings
 
 ---
 
-## 12. Post-Migration Cleanup (after transition)
+## 12. Post-Migration Cleanup (done)
 
-Once all Commerce charges have settled and new system is confirmed working:
-
-- [ ] Remove `COINBASE_COMMERCE_WEBHOOK_SECRET` from config
-- [ ] Remove `_detect_webhook_format()` and `verify_legacy_commerce_signature()` from webhook handler
-- [ ] Remove `_handle_legacy_commerce_webhook()` from webhook handler
-- [ ] Remove legacy event types and `handle_charge_confirmed()` from webhook service
-- [ ] Update webhook endpoint to only accept `X-Hook0-Signature`
+- [x] Remove `COINBASE_COMMERCE_WEBHOOK_SECRET` from config
+- [x] Remove `verify_legacy_commerce_signature()` and the Commerce branch of `_detect_webhook_format()`
+- [x] Remove `_handle_legacy_commerce_webhook()` from webhook handler
+- [x] Remove Commerce event types and `handle_charge_confirmed()` from webhook service
+- [x] Webhook endpoint accepts only `X-Webhook-Signature` / `X-Hook0-Signature`
 
 ---
 
@@ -291,10 +276,6 @@ Ensure alerts are configured for these log event types:
 - `coinbase_pl_webhook_invalid_signature` — Signature mismatch (security)
 - `coinbase_pl_webhook_replay` — Replay attack attempt (security)
 - `coinbase_payment_link_error` — API call failures (operational)
-
-**Legacy Commerce (transition period):**
-- `coinbase_legacy_webhook_not_configured` — Legacy secret missing
-- `coinbase_legacy_webhook_invalid_signature` — Legacy signature mismatch
 
 ---
 
