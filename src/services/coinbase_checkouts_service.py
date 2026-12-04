@@ -1,10 +1,10 @@
 """
-Coinbase Business Payment Link API service.
+Coinbase Business Checkouts API service.
 
-Provides CRUD operations for creating, listing, retrieving, and deactivating
-payment links via the Coinbase Business REST API.
+Provides operations for creating, listing, retrieving, and deactivating
+checkouts via the Coinbase Business REST API.
 
-API Reference: https://docs.cdp.coinbase.com/api-reference/business-api/rest-api/payment-links/introduction
+API Reference: https://docs.cdp.coinbase.com/api-reference/business-api/rest-api/checkouts/introduction
 """
 from typing import Optional, Dict, Any
 
@@ -15,23 +15,23 @@ from src.core.logging_config import get_core_logger
 
 logger = get_core_logger()
 
-# Payment Link API base path (includes /sandbox prefix when CDP_SANDBOX=true)
-PAYMENT_LINKS_PATH = f"{CDP_PATH_PREFIX}/api/v1/payment-links"
+# Checkouts API base path (includes /sandbox prefix when CDP_SANDBOX=true)
+CHECKOUTS_PATH = f"{CDP_PATH_PREFIX}/api/v1/checkouts"
 
 # Default timeout for API calls (seconds)
 DEFAULT_TIMEOUT = 30.0
 
 
-class CoinbasePaymentLinkService:
+class CoinbaseCheckoutsService:
     """
-    Service for managing Coinbase Business Payment Links.
+    Service for managing Coinbase Business Checkouts.
 
-    Payment links are single-use USDC payment URLs that can be shared
-    with customers. Once paid, a webhook is fired and the link status
+    Checkouts are single-use USDC payment URLs that can be shared
+    with customers. Once paid, a webhook is fired and the checkout status
     transitions to COMPLETED.
     """
 
-    async def create_payment_link(
+    async def create_checkout(
         self,
         amount: str,
         currency: str = "USDC",
@@ -43,7 +43,7 @@ class CoinbasePaymentLinkService:
         idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Create a new payment link.
+        Create a new checkout.
 
         Args:
             amount: Payment amount as a string (e.g., "100.00")
@@ -56,13 +56,13 @@ class CoinbasePaymentLinkService:
             idempotency_key: Optional idempotency key for the request
 
         Returns:
-            Payment link response dict with id, url, status, etc.
+            Checkout response dict with id, url, status, etc.
 
         Raises:
             httpx.HTTPStatusError: On API error responses
             ValueError: If CDP credentials are not configured
         """
-        path = PAYMENT_LINKS_PATH
+        path = CHECKOUTS_PATH
         headers = get_auth_headers("POST", path)
 
         if idempotency_key:
@@ -94,22 +94,22 @@ class CoinbasePaymentLinkService:
 
         result = response.json()
         logger.info(
-            "Created Coinbase Payment Link",
-            payment_link_id=result.get("id"),
-            payment_link_url=result.get("url"),
+            "Created Coinbase Checkout",
+            checkout_id=result.get("id"),
+            checkout_url=result.get("url"),
             amount=amount,
             currency=currency,
         )
         return result
 
-    async def list_payment_links(
+    async def list_checkouts(
         self,
         page_size: int = 20,
         page_token: Optional[str] = None,
         status: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        List payment links with optional filtering and pagination.
+        List checkouts with optional filtering and pagination.
 
         Args:
             page_size: Max results per page (default 20, max 100)
@@ -117,9 +117,9 @@ class CoinbasePaymentLinkService:
             status: Filter by status (ACTIVE, COMPLETED, EXPIRED, DEACTIVATED)
 
         Returns:
-            Paginated response with payment links and pagination info
+            Paginated response ({"paymentLinks": [...], "nextPageToken": ...})
         """
-        path = PAYMENT_LINKS_PATH
+        path = CHECKOUTS_PATH
         headers = get_auth_headers("GET", path)
 
         params: Dict[str, Any] = {"pageSize": page_size}
@@ -136,19 +136,24 @@ class CoinbasePaymentLinkService:
             )
             response.raise_for_status()
 
-        return response.json()
+        data = response.json()
+        # Coinbase list envelope key is "checkouts"; keep the public "paymentLinks" alias
+        return {
+            "paymentLinks": data.get("checkouts", []),
+            "nextPageToken": data.get("nextPageToken"),
+        }
 
-    async def get_payment_link(self, payment_link_id: str) -> Dict[str, Any]:
+    async def get_checkout(self, id: str) -> Dict[str, Any]:
         """
-        Retrieve a single payment link by ID.
+        Retrieve a single checkout by ID.
 
         Args:
-            payment_link_id: The 24-char hex payment link ID
+            id: The checkout ID
 
         Returns:
-            Payment link details
+            Checkout details
         """
-        path = f"{PAYMENT_LINKS_PATH}/{payment_link_id}"
+        path = f"{CHECKOUTS_PATH}/{id}"
         headers = get_auth_headers("GET", path)
 
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
@@ -160,17 +165,17 @@ class CoinbasePaymentLinkService:
 
         return response.json()
 
-    async def deactivate_payment_link(self, payment_link_id: str) -> Dict[str, Any]:
+    async def deactivate_checkout(self, id: str) -> Dict[str, Any]:
         """
-        Deactivate a payment link (prevents further payments).
+        Deactivate a checkout (prevents further payments).
 
         Args:
-            payment_link_id: The 24-char hex payment link ID
+            id: The checkout ID
 
         Returns:
-            Updated payment link with DEACTIVATED status
+            Updated checkout with DEACTIVATED status
         """
-        path = f"{PAYMENT_LINKS_PATH}/{payment_link_id}/deactivate"
+        path = f"{CHECKOUTS_PATH}/{id}/deactivate"
         headers = get_auth_headers("POST", path)
 
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
@@ -182,12 +187,12 @@ class CoinbasePaymentLinkService:
 
         result = response.json()
         logger.info(
-            "Deactivated Coinbase Payment Link",
-            payment_link_id=payment_link_id,
+            "Deactivated Coinbase Checkout",
+            checkout_id=id,
             new_status=result.get("status"),
         )
         return result
 
 
 # Singleton instance
-coinbase_payment_link_service = CoinbasePaymentLinkService()
+coinbase_checkouts_service = CoinbaseCheckoutsService()
