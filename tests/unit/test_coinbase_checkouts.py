@@ -524,16 +524,35 @@ class TestServiceHandlePaymentSuccess:
 
     @pytest.mark.asyncio
     async def test_integrity_error_path(self, patch_crud, settings):
-        """IntegrityError -> Already processed and rollback called."""
+        """IntegrityError with a duplicate present after rollback -> Already processed."""
         service = CoinbaseWebhookService()
         async def failing_create(**kwargs):
             raise sqlalchemy.exc.IntegrityError("stmt", {}, Exception("dup"))
-        with patch.object(service, "_create_purchase_entry", new=failing_create):
+        dedupe = AsyncMock(side_effect=[None, MagicMock(id=99)])
+        with patch.object(service, "_create_purchase_entry", new=failing_create), \
+                patch.object(service, "_check_payment_success_duplicate", new=dedupe):
             db = AsyncMock()
             payload = self._make_payload()
             result = await service.handle_payment_success(db, payload, event_type="checkout.payment.success")
             assert result == (True, "Already processed")
             db.rollback.assert_awaited_once()
+            assert dedupe.await_count == 2
+
+    @pytest.mark.asyncio
+    async def test_integrity_error_without_duplicate_returns_failure(self, patch_crud, settings):
+        """IntegrityError with no duplicate after rollback -> failure so the route returns 500 and Coinbase retries."""
+        service = CoinbaseWebhookService()
+        async def failing_create(**kwargs):
+            raise sqlalchemy.exc.IntegrityError("stmt", {}, Exception("fk"))
+        dedupe = AsyncMock(return_value=None)
+        with patch.object(service, "_create_purchase_entry", new=failing_create), \
+                patch.object(service, "_check_payment_success_duplicate", new=dedupe):
+            db = AsyncMock()
+            payload = self._make_payload()
+            result = await service.handle_payment_success(db, payload, event_type="checkout.payment.success")
+            assert result == (False, "Integrity error processing payment")
+            db.rollback.assert_awaited_once()
+            assert dedupe.await_count == 2
 
     @pytest.mark.asyncio
     async def test_concurrency_cross_family(self, patch_crud, settings):
@@ -547,15 +566,20 @@ class TestServiceHandlePaymentSuccess:
             rows[key] = 1
             return MagicMock(id=len(rows))
 
+        async def fake_dedupe(db, resource_id, log_context):
+            return MagicMock(id=1) if rows else None
+
         service = CoinbaseWebhookService()
-        with patch.object(service, "_create_purchase_entry", new=fake_create):
+        with patch.object(service, "_create_purchase_entry", new=fake_create), \
+                patch.object(service, "_check_payment_success_duplicate", new=fake_dedupe):
             payload = self._make_payload()
             db = AsyncMock()
             results = await asyncio.gather(
                 service.handle_payment_success(db, payload, event_type="payment_link.payment.success"),
                 service.handle_payment_success(db, payload, event_type="checkout.payment.success"),
             )
-            assert all(r == (True, "Credits added successfully") or r == (True, "Already processed") for r in results)
+            assert sorted(r[1] for r in results) == ["Already processed", "Credits added successfully"]
+            assert all(r[0] for r in results)
             # Only one entry created because both calls share the same idempotency_key
             assert len(rows) == 1
 
@@ -586,14 +610,12 @@ class TestServiceHandlePaymentSuccess:
         """handle_refund_event returns True and doesn't touch db commit/add."""
         service = CoinbaseWebhookService()
         db = AsyncMock()
-        from src.services import coinbase_webhook_service as cws
-        # The actual implementation may have more logic; we patch it
-        with patch.object(service, "handle_refund_event", new=AsyncMock(return_value=(True, "ok"))):
-            payload = self._make_payload(eventType="checkout.refund.success")
-            result = await service.handle_refund_event(db, payload, event_type="checkout.refund.success")
-            assert result == (True, "ok")
-            db.commit.assert_not_awaited()
-            db.add.assert_not_called()
+        payload = self._make_payload(eventType="checkout.refund.success")
+        result = await service.handle_refund_event(db, payload, event_type="checkout.refund.success")
+        assert result == (True, "Refund event acknowledged")
+        assert db.method_calls == []
+        db.commit.assert_not_awaited()
+        db.add.assert_not_called()
 
 
 # =====================================================================
@@ -648,3 +670,13 @@ class TestOutboundService:
         ):
             result = await checkouts_module.coinbase_checkouts_service.list_checkouts()
         assert result == {"paymentLinks": [{"id": "a"}], "nextPageToken": "n"}
+
+
+@pytest.mark.asyncio
+async def test_non_string_event_type_rejected_with_400():
+    """A non-string eventType is rejected as an invalid payload (400), not a 500."""
+    with patch.object(coinbase_webhook_service, "handle_payment_success", new=AsyncMock()) as mock_success:
+        with pytest.raises(HTTPException) as exc_info:
+            await webhook_api._handle_payment_link_webhook({"id": "chk_123", "eventType": 123}, AsyncMock())
+        assert exc_info.value.status_code == 400
+        mock_success.assert_not_awaited()

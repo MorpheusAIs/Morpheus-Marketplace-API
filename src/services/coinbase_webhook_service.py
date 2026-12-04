@@ -458,13 +458,23 @@ class CoinbaseWebhookService:
                 description=description,
                 idempotency_key=self._get_payment_success_key(resource_id),
             )
-        except IntegrityError:
+        except IntegrityError as e:
             await db.rollback()
-            logger.info(
-                "Coinbase payment already processed (concurrent insert)",
+            existing = await self._check_payment_success_duplicate(
+                db, resource_id, log_context
+            )
+            if existing:
+                logger.info(
+                    "Coinbase payment already processed (concurrent insert)",
+                    **log_context,
+                )
+                return True, "Already processed"
+            logger.error(
+                "Integrity error processing Coinbase payment (no existing entry)",
+                error_type=type(e).__name__,
                 **log_context,
             )
-            return True, "Already processed"
+            return False, "Integrity error processing payment"
 
         logger.info(
             "Processed Coinbase payment success",

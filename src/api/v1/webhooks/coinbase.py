@@ -292,7 +292,7 @@ async def _handle_payment_link_webhook(
     event_type = payload.get("eventType")
     payment_link_id = payload.get("id")
 
-    if not event_type or not payment_link_id:
+    if not isinstance(event_type, str) or not event_type or not payment_link_id:
         logger.warning(
             "Invalid Payment Link webhook payload (missing eventType or id)",
             payload_keys=list(payload.keys()) if isinstance(payload, dict) else None,
