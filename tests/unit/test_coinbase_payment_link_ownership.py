@@ -44,8 +44,8 @@ async def test_owner_can_read_own_payment_link():
     """The user who created the link (matching metadata.user_id) gets it back."""
     owner = _user("owner-sub-123")
     with patch.object(
-        coinbase_api.coinbase_payment_link_service,
-        "get_payment_link",
+        coinbase_api.coinbase_checkouts_service,
+        "get_checkout",
         AsyncMock(return_value=_link("owner-sub-123")),
     ):
         result = await coinbase_api.get_payment_link(
@@ -62,8 +62,8 @@ async def test_other_user_gets_404_not_the_record():
     """A different authenticated user must not be able to read the link."""
     attacker = _user("attacker-sub-999", user_id=2)
     with patch.object(
-        coinbase_api.coinbase_payment_link_service,
-        "get_payment_link",
+        coinbase_api.coinbase_checkouts_service,
+        "get_checkout",
         AsyncMock(return_value=_link("owner-sub-123")),
     ):
         with pytest.raises(HTTPException) as exc_info:
@@ -80,8 +80,8 @@ async def test_link_without_owner_metadata_is_denied():
     """A link lacking metadata.user_id cannot be claimed by any caller."""
     caller = _user("someone-sub-123")
     with patch.object(
-        coinbase_api.coinbase_payment_link_service,
-        "get_payment_link",
+        coinbase_api.coinbase_checkouts_service,
+        "get_checkout",
         AsyncMock(return_value=_link(None)),
     ):
         with pytest.raises(HTTPException) as exc_info:

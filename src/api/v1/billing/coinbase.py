@@ -13,7 +13,7 @@ from ....schemas.payment_link import (
 )
 from ....core.logging_config import get_api_logger
 from ....utils.error_sanitizer import sanitize_error_message
-from ....services.coinbase_payment_link_service import coinbase_payment_link_service
+from ....services.coinbase_checkouts_service import coinbase_checkouts_service
 
 logger = get_api_logger()
 
@@ -36,7 +36,7 @@ async def create_payment_link(
         metadata = request.metadata or {}
         metadata["user_id"] = current_user.cognito_user_id
 
-        result = await coinbase_payment_link_service.create_payment_link(
+        result = await coinbase_checkouts_service.create_checkout(
             amount=request.amount,
             currency=request.currency,
             metadata=metadata,
@@ -89,7 +89,7 @@ async def get_payment_link(
     by enumerating ids.
     """
     try:
-        result = await coinbase_payment_link_service.get_payment_link(payment_link_id)
+        result = await coinbase_checkouts_service.get_checkout(payment_link_id)
 
         owner_id = (result.get("metadata") or {}).get("user_id")
         if owner_id != current_user.cognito_user_id:
