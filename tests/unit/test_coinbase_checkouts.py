@@ -253,8 +253,8 @@ class TestSignatureSelection:
         result = webhook_api._detect_webhook_format(request)
         assert result == "payment_link"
 
-    def test_detect_webhook_format_legacy(self, settings):
-        """_detect_webhook_format returns 'legacy_commerce' for x-cc-webhook-signature only."""
+    def test_detect_webhook_format_x_cc_only_is_unknown(self, settings):
+        """x-cc-webhook-signature alone is not a supported format -> 'unknown'."""
         headers = {
             "x-cc-webhook-signature": "some_sig",
             "content-type": "application/json",
@@ -266,7 +266,7 @@ class TestSignatureSelection:
             "headers": [(k.lower().encode(), v.encode()) for k, v in headers.items()],
         })
         result = webhook_api._detect_webhook_format(request)
-        assert result == "legacy_commerce"
+        assert result == "unknown"
 
     def test_detect_webhook_format_unknown(self, settings):
         """No signature headers -> 'unknown'."""
@@ -313,6 +313,39 @@ class TestHeadRoute:
             # verify should not have been awaited on HEAD
             mock_verify.assert_not_awaited()
             mock_verify.assert_not_called()
+
+
+class TestCommerceRemoved:
+    """The Commerce charge webhook path is gone; its requests get a 400."""
+
+    def test_x_cc_only_post_returns_400(self, settings):
+        app = FastAPI()
+        app.include_router(webhook_api.router)
+        db = AsyncMock()
+        app.dependency_overrides[webhook_api.get_db_session] = lambda: db
+        body = json.dumps({"id": "d1", "event": {"id": "e1", "type": "charge:confirmed", "data": {}}})
+        with (
+            patch.object(webhook_api, "verify_payment_link_signature", new=AsyncMock()) as mock_verify,
+            patch.object(webhook_api, "_handle_payment_link_webhook", new=AsyncMock()) as mock_handle,
+        ):
+            response = TestClient(app).post(
+                "/coinbase",
+                content=body,
+                headers={"content-type": "application/json", "x-cc-webhook-signature": "abc"},
+            )
+        assert response.status_code == 400
+        assert response.json() == {"detail": "Missing webhook signature header"}
+        mock_verify.assert_not_awaited()
+        mock_handle.assert_not_awaited()
+        assert db.method_calls == []
+
+    def test_commerce_symbols_removed(self):
+        from src.core.config import Settings
+        assert not hasattr(webhook_api, "verify_legacy_commerce_signature")
+        assert not hasattr(webhook_api, "_handle_legacy_commerce_webhook")
+        assert not hasattr(CoinbaseWebhookService, "handle_charge_confirmed")
+        assert not hasattr(CoinbaseWebhookService, "EVENT_TYPE_CHARGE_CONFIRMED")
+        assert "COINBASE_COMMERCE_WEBHOOK_SECRET" not in Settings.model_fields
 
 
 # =====================================================================
