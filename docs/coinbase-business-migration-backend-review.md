@@ -219,7 +219,7 @@ POST /api/v1/webhooks/coinbase
 - `src/api/v1/webhooks/coinbase.py` — Dual-format webhook endpoint with auto-detection
 - `src/services/coinbase_webhook_service.py` — Event handlers for both formats
 - `src/api/v1/billing/coinbase.py` — New Payment Link CRUD endpoints (user-facing)
-- `src/services/coinbase_payment_link_service.py` — Payment Link API client
+- `src/services/coinbase_checkouts_service.py` — Checkouts API client (renamed from `coinbase_payment_link_service.py`)
 - `src/services/coinbase_auth.py` — CDP JWT auth for API calls
 - `src/core/config.py` — Both `COINBASE_COMMERCE_WEBHOOK_SECRET` and `COINBASE_PAYMENT_LINK_WEBHOOK_SECRET`
 

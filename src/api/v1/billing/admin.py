@@ -33,7 +33,7 @@ from ....core.logging_config import get_api_logger
 from ....utils.error_sanitizer import sanitize_error_message
 from ....core.config import settings
 from ....services.cache_service import cache_service
-from ....services.coinbase_payment_link_service import coinbase_payment_link_service
+from ....services.coinbase_checkouts_service import coinbase_checkouts_service
 
 logger = get_api_logger()
 
@@ -440,7 +440,7 @@ async def list_payment_links(
     Status values: ACTIVE, PROCESSING, COMPLETED, EXPIRED, DEACTIVATED, FAILED.
     """
     try:
-        result = await coinbase_payment_link_service.list_payment_links(
+        result = await coinbase_checkouts_service.list_checkouts(
             page_size=page_size,
             page_token=page_token,
             status=link_status,
@@ -478,7 +478,7 @@ async def deactivate_payment_link(
     Prevents further payments on this link. Cannot be undone.
     """
     try:
-        result = await coinbase_payment_link_service.deactivate_payment_link(payment_link_id)
+        result = await coinbase_checkouts_service.deactivate_checkout(payment_link_id)
 
         logger.info(
             "Payment link deactivated via admin API",
