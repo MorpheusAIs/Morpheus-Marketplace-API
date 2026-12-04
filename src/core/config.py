@@ -398,10 +398,6 @@ class Settings(BaseSettings):
     STRIPE_SECRET_KEY: str | None = Field(default=os.getenv("STRIPE_SECRET_KEY"))
     STRIPE_WEBHOOK_SECRET: str | None = Field(default=os.getenv("STRIPE_WEBHOOK_SECRET"))
     
-    # Coinbase Commerce Settings (Legacy - kept for backward compatibility)
-    # Required for processing legacy Coinbase Commerce charge webhooks
-    COINBASE_COMMERCE_WEBHOOK_SECRET: str | None = Field(default=os.getenv("COINBASE_COMMERCE_WEBHOOK_SECRET"))
-    
     # Coinbase Business / CDP Settings
     # Payment Link webhook signature verification secret
     # Secret from metadata.secret returned when creating a webhook subscription
