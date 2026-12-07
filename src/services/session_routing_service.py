@@ -120,6 +120,15 @@ P2P_OFFRAMP_HINT = (
     "https://nodedocs.mor.org/consumers/quickstart"
 )
 
+# A proxy-router that lists this capability funds an open from its wallet's
+# delegate-staking pool on its own when the pool covers the stake; only then
+# does the pool count toward the MOR low-water mark.
+POOL_FUNDING_CAPABILITY = "session-funding-auto-v1"
+# How long a pool or capability answer that will not change soon is held,
+# and how soon any other failed read is retried.
+POOL_PROBE_STEADY_SECONDS = 300.0
+POOL_PROBE_RETRY_SECONDS = 2.0
+
 
 class SessionGatewayCapacityError(SessionRoutingError):
     """Hosted-gateway capacity / price refusal (HTTP 503 model_unavailable)."""
@@ -135,7 +144,11 @@ class SessionGatewayCapacityError(SessionRoutingError):
 
 
 class SessionMorReservedError(SessionGatewayCapacityError):
-    """Raised when liquid wallet MOR is at/below the warm-model low-water mark."""
+    """Raised when stakeable MOR is at/below the warm-model low-water mark.
+
+    Stakeable MOR is the wallet's own MOR (balance_mor) plus the stake its
+    delegate-staking pool can draw now (pool_available_mor).
+    """
 
     def __init__(
         self,
@@ -143,10 +156,12 @@ class SessionMorReservedError(SessionGatewayCapacityError):
         model_id: Optional[str] = None,
         balance_mor: Optional[float] = None,
         low_water_mark_mor: float = 0,
+        pool_available_mor: float = 0,
     ):
         super().__init__(message, model_id=model_id, category="warm_reserve")
         self.balance_mor = balance_mor
         self.low_water_mark_mor = low_water_mark_mor
+        self.pool_available_mor = pool_available_mor
 
 
 class SessionPriceGateError(SessionGatewayCapacityError):
@@ -252,6 +267,15 @@ class SessionRoutingService:
         # Short-lived liquid MOR balance cache for the low-water mark gate.
         # (monotonic_expiry, balance_mor). Per-replica; fail-open on miss/error.
         self._mor_balance_cache: Optional[tuple] = None
+        # Same for the stake the wallet's delegate-staking pool can draw now.
+        # (monotonic_expiry, pool_mor). A failed read is cached as 0.
+        self._pool_stake_cache: Optional[tuple] = None
+        # Whether the proxy-router funds opens from that pool on its own.
+        # (monotonic_expiry, supported).
+        self._pool_funding_cache: Optional[tuple] = None
+        # Consecutive transient failures of those two reads, for the backoff;
+        # only a pool answer resets it.
+        self._pool_probe_failures = 0
 
         # Per-replica fallback for premium daylock counters when Redis is down.
         # Keyed by UTC date string -> spent MOR. Prefer Redis in multi-replica.
@@ -419,8 +443,103 @@ class SessionRoutingService:
             )
             return None
 
+    def _pool_probe_failure_ttl(self, error: Exception) -> float:
+        """How long a failed pool or config read is held.
+
+        403 (missing permission), 404 (router without the route) and 501
+        (Diamond without the Stage 1 cut) will not change soon. Any other
+        failure is retried after a moment, so one hiccup does not refuse
+        opens the pool could fund; the wait doubles while it keeps failing.
+        """
+        if getattr(error, "status_code", None) in (403, 404, 501):
+            return POOL_PROBE_STEADY_SECONDS
+        self._pool_probe_failures += 1
+        return min(POOL_PROBE_RETRY_SECONDS * 2 ** (self._pool_probe_failures - 1), POOL_PROBE_STEADY_SECONDS)
+
+    async def _router_funds_from_pool(self) -> bool:
+        """Whether the proxy-router draws a stake from the wallet's pool on its own.
+
+        Only such a router (session-funding-auto-v1) spends the pool for an
+        open the gateway sends, so only there does the pool count toward the
+        low-water mark. A failed GET /config counts as no.
+        """
+        cached = self._pool_funding_cache
+        if cached is not None:
+            expiry, supported = cached
+            if time.monotonic() < expiry:
+                return supported
+
+        supported, ttl = False, POOL_PROBE_STEADY_SECONDS
+        try:
+            response = await proxy_router_service.getProxyRouterConfig()
+            payload = response.json()
+            capabilities = payload.get("GatewayCapabilities") if isinstance(payload, dict) else None
+            supported = isinstance(capabilities, list) and POOL_FUNDING_CAPABILITY in capabilities
+            # A yes is held only as long as a balance, so a router rolled back
+            # to a build without the capability stops counting the pool soon.
+            if supported:
+                ttl = max(0.0, float(settings.SESSION_MOR_BALANCE_CACHE_SECONDS))
+        except Exception as e:
+            ttl = self._pool_probe_failure_ttl(e)
+            logger.info(
+                "Proxy-router capabilities not readable; not counting the pool",
+                error=str(e),
+                event_type="mor_pool_capability_read_error",
+            )
+        self._pool_funding_cache = (time.monotonic() + ttl, supported)
+        return supported
+
+    async def _get_pool_available_mor(self) -> float:
+        """Stake (MOR) the wallet's delegate-staking pool can draw now.
+
+        0 unless the proxy-router funds opens from the pool on its own. A
+        pool that cannot be read counts as 0, so the gate is never looser
+        than with the wallet alone. An answer is cached like the balance; a
+        failure for _pool_probe_failure_ttl.
+        """
+        cached = self._pool_stake_cache
+        if cached is not None:
+            expiry, pool_mor = cached
+            if time.monotonic() < expiry:
+                return pool_mor
+
+        if not await self._router_funds_from_pool():
+            return 0.0
+
+        pool_mor = 0.0
+        ttl = max(0.0, float(settings.SESSION_MOR_BALANCE_CACHE_SECONDS))
+        try:
+            response = await proxy_router_service.getBlockchainPool()
+            payload = response.json()
+            raw = payload.get("availableStake") if isinstance(payload, dict) else None
+            parsed = self._parse_mor_balance_wei(raw)
+            self._pool_probe_failures = 0
+            if parsed is None:
+                logger.warning(
+                    "Could not parse availableStake from blockchain pool; counting 0",
+                    available_stake_raw=raw,
+                    event_type="mor_pool_parse_error",
+                )
+            else:
+                pool_mor = parsed
+        except Exception as e:
+            ttl = self._pool_probe_failure_ttl(e)
+            logger.info(
+                "Delegate-staking pool not readable; counting 0",
+                error=str(e),
+                event_type="mor_pool_read_error",
+            )
+        self._pool_stake_cache = (time.monotonic() + ttl, pool_mor)
+        return pool_mor
+
     async def _ensure_mor_low_water_allows_open(self, model_id: str) -> None:
         """Raise SessionMorReservedError for non-warm opens at/below the MOR floor.
+
+        The floor applies to stakeable MOR: the wallet's own MOR plus the
+        stake its delegate-staking pool can draw now, since a proxy-router
+        with session-funding-auto-v1 funds a session from the pool when the
+        pool covers the stake. The pool is read only when the wallet alone is
+        at/below the floor.
 
         Warm (preferred) models skip this gate. Watermark 0 disables it.
         Balance read failure fails open (allow the open).
@@ -434,12 +553,16 @@ class SessionRoutingService:
         balance = await self._get_liquid_mor_balance()
         if balance is None:
             return
+        if balance > watermark:
+            return
 
-        if balance <= watermark:
+        pool_mor = await self._get_pool_available_mor()
+        if balance + pool_mor <= watermark:
             logger.warning(
                 "MOR low-water mark reached; refusing non-warm open",
                 model_id=model_id,
                 balance_mor=balance,
+                pool_available_mor=pool_mor,
                 low_water_mark_mor=watermark,
                 event_type="session_mor_low_water_reserved",
             )
@@ -449,6 +572,7 @@ class SessionRoutingService:
                 model_id=model_id,
                 balance_mor=balance,
                 low_water_mark_mor=watermark,
+                pool_available_mor=pool_mor,
             )
 
     async def _ensure_max_bid_pps_allows_open(self, model_id: str) -> None:

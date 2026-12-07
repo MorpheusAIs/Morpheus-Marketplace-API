@@ -1616,6 +1616,55 @@ async def getBlockchainBalance() -> httpx.Response:
         raise ProxyRouterServiceError(f"Failed to get blockchain balance: {str(e)}")
 
 
+async def getBlockchainPool() -> httpx.Response:
+    """
+    Get the delegate-staking pool of the proxy-router's configured wallet.
+
+    GET /blockchain/pool — ``availableStake`` (wei string) is the stake the
+    pool's next session can draw now. A proxy-router without pool support
+    answers 404, and one on a Diamond without the Stage 1 cut answers 501.
+    Single attempt: callers treat any failure as an empty pool.
+
+    Raises:
+        ProxyRouterServiceError: If the request fails
+    """
+    try:
+        return await _execute_request(
+            "GET",
+            "blockchain/pool",
+            timeout=10.0,
+            max_retries=1,
+        )
+    except Exception as e:
+        if isinstance(e, ProxyRouterServiceError):
+            raise
+        raise ProxyRouterServiceError(f"Failed to get blockchain pool: {str(e)}")
+
+
+async def getProxyRouterConfig() -> httpx.Response:
+    """
+    Get the proxy-router's running config.
+
+    GET /config — ``GatewayCapabilities`` lists the features a companion
+    gateway can rely on. Needs the ``system_config`` permission. Single
+    attempt: callers treat any failure as no capabilities.
+
+    Raises:
+        ProxyRouterServiceError: If the request fails
+    """
+    try:
+        return await _execute_request(
+            "GET",
+            "config",
+            timeout=10.0,
+            max_retries=1,
+        )
+    except Exception as e:
+        if isinstance(e, ProxyRouterServiceError):
+            raise
+        raise ProxyRouterServiceError(f"Failed to get proxy-router config: {str(e)}")
+
+
 async def approveSpending(
     *,
     spender: str,

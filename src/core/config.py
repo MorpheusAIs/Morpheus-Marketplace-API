@@ -241,9 +241,14 @@ class Settings(BaseSettings):
     )
 
     # --- Warm-model MOR low-water mark ---------------------------------------
-    # Liquid consumer-wallet MOR floor reserved for warm (preferred) session
-    # opens. When balance <= this value, non-warm models cannot open new
-    # on-chain sessions (idle claims still succeed). Warm models skip the gate.
+    # Stakeable MOR floor reserved for warm (preferred) session opens: the
+    # consumer wallet's MOR plus the stake its delegate-staking pool can draw
+    # now (GET /blockchain/pool availableStake). The pool counts only when the
+    # proxy-router lists session-funding-auto-v1 in GET /config, and is 0
+    # when the node has no pool; both reads need the node's get_pool and
+    # system_config permissions.
+    # When that sum <= this value, non-warm models cannot open new on-chain
+    # sessions (idle claims still succeed). Warm models skip the gate.
     # 0 DISABLES the check — ships inert; turn on per-env via secrets
     # (prod target ~15000 MOR). Distinct from soft caps (session count vs MOR).
     SESSION_MOR_LOW_WATER_MARK_MOR: float = Field(
