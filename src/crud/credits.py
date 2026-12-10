@@ -938,3 +938,36 @@ async def get_monthly_spending(
     
     # Convert to list of tuples
     return [(int(row.month), row.total or Decimal("0"), row.count or 0) for row in rows]
+
+
+async def get_usage_spend_since(
+    db: AsyncSession,
+    user_id: int,
+    since: datetime,
+    exclude_unit_type: Optional[str] = None,
+) -> Decimal:
+    """
+    Total posted usage charged to a user since *since*, as a positive USD amount.
+
+    Paid and staking credit both count. Rows whose unit_type equals
+    *exclude_unit_type* are left out (e.g. session start fees, so a fee never
+    counts as usage).
+
+    Args:
+        since: Naive UTC, like the created_at column.
+    """
+    conditions = [
+        CreditLedger.user_id == user_id,
+        CreditLedger.status == LedgerStatus.posted,
+        CreditLedger.entry_type == LedgerEntryType.usage_charge,
+        CreditLedger.created_at >= since,
+    ]
+    if exclude_unit_type is not None:
+        conditions.append(CreditLedger.unit_type.is_distinct_from(exclude_unit_type))
+
+    result = await db.execute(
+        select(func.sum(CreditLedger.amount_paid + CreditLedger.amount_staking)).where(*conditions)
+    )
+    total = result.scalar() or Decimal("0")
+    # Charges are stored negative
+    return -total

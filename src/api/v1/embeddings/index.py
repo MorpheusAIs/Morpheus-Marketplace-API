@@ -115,7 +115,11 @@ async def create_embeddings(
             session_id = await session_routing_service.route_request(
                 user_id=user.id,
                 requested_model=requested_model,
-                model_type='EMBEDDINGS'
+                model_type='EMBEDDINGS',
+                # Session start fee: held only if this request opens a session
+                before_open=lambda: _reserve_session_open_fee(
+                    user, ledger_entry_id, embeddings_logger
+                ),
             )
 
             embeddings_logger.info("Session routed successfully",
@@ -180,6 +184,12 @@ async def create_embeddings(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail=f"Error opening session: {e.message}"
             )
+        except HTTPException as e:
+            # Session start fee not covered (402): unfunded, not a session failure
+            await _void_billing_hold(
+                user.id, ledger_entry_id, "insufficient_balance", str(e.detail), embeddings_logger
+            )
+            raise
         except Exception as e:
             embeddings_logger.error("Error in session handling",
                             request_id=request_id,
@@ -407,6 +417,45 @@ async def _check_rate_limits(
     )
     
     return result
+
+
+async def _reserve_session_open_fee(user: User, ledger_entry_id: uuid.UUID, embeddings_logger) -> None:
+    """Hold the session start fee before a new session is opened for this request.
+    
+    No-op when the fee is disabled or waived for the account. The fee follows
+    the usage hold from here: charged when the request is billed, given back
+    when it is voided.
+    
+    Raises:
+        HTTPException: 402 when the balance cannot cover the fee.
+    """
+    async with get_db() as db:
+        fee = await billing_service.reserve_session_open_fee(db, user.id, ledger_entry_id)
+    
+    if not fee.success:
+        embeddings_logger.warning(
+            "Insufficient balance for the session start fee",
+            available_balance=str(fee.available_balance),
+            estimated_cost=str(fee.fee),
+            event_type="insufficient_balance",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            detail={
+                "error": "insufficient_balance",
+                "message": "Insufficient credits for the session start fee",
+                "available_balance": str(fee.available_balance),
+                "estimated_cost": str(fee.fee),
+            },
+        )
+    
+    if fee.charged or fee.waived:
+        embeddings_logger.info(
+            "Session start fee waived" if fee.waived else "Session start fee held",
+            fee=None if fee.waived else str(fee.fee),
+            waived=fee.waived,
+            event_type="session_open_fee_reserved",
+        )
 
 
 async def _create_billing_hold(
