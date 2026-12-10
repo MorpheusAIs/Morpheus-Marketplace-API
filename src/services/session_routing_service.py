@@ -1521,6 +1521,7 @@ class SessionRoutingService:
         requested_model: Optional[str] = None,
         model_type: str = "LLM",
         omit_provider: Optional[str] = None,
+        before_open: Optional[Callable[[], Awaitable[None]]] = None,
     ) -> str:
         """
         Route an authorized request to an appropriate session.
@@ -1539,6 +1540,12 @@ class SessionRoutingService:
                 failover after a prompt failure. Idle sessions on that
                 provider are skipped and a newly opened session excludes it
                 from the proxy-router's bid selection.
+            before_open: Awaited only when this request has to open a new
+                session (no idle one to claim), after the soft-cap / MOR
+                low-water / premium-budget gates pass and before the on-chain
+                open. Billing uses it to hold the session start fee. If it
+                raises, no session is opened and the exception propagates.
+                Never awaited when an idle session is reused.
 
         Returns:
             str: Session ID to use for the request
@@ -1596,6 +1603,8 @@ class SessionRoutingService:
 
         route_logger.info("No idle session for model, opening a new one",
                          event_type="no_idle_session")
+        if before_open is not None:
+            await before_open()
         return await self._open_session_for_model(
             model_id=model_id,
             model_name=requested_model,
