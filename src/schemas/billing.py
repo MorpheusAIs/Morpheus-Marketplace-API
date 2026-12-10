@@ -216,6 +216,8 @@ class UsageEntryResponse(BaseModel):
     amount_total: DecimalStr
     request_id: Optional[str] = None
     api_key_id: Optional[int] = None
+    # Null for token usage. "session_open" marks a session start fee line.
+    unit_type: Optional[str] = None
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -349,6 +351,17 @@ class UsageHoldResponse(BaseModel):
     estimated_cost: Optional[DecimalStr] = None
     available_balance: Optional[DecimalStr] = None
     success: bool
+    error: Optional[str] = None
+
+
+class SessionOpenFeeResponse(BaseModel):
+    """Internal response from reserving the session start fee before an open."""
+    success: bool  # False only when the balance cannot cover the fee
+    charged: bool = False  # A fee hold exists for this request
+    waived: bool = False  # The account's recent usage waives the fee
+    ledger_entry_id: Optional[uuid.UUID] = None  # The fee hold
+    fee: Optional[DecimalStr] = None
+    available_balance: Optional[DecimalStr] = None
     error: Optional[str] = None
 
 

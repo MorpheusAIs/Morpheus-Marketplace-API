@@ -163,6 +163,20 @@ class Settings(BaseSettings):
     SIGNUP_BONUS_AMOUNT: Decimal = Field(default=Decimal(os.getenv("SIGNUP_BONUS_AMOUNT", "1")))
     SIGNUP_BONUS_IP_WINDOW_HOURS: int = Field(default=int(os.getenv("SIGNUP_BONUS_IP_WINDOW_HOURS", "24")))
 
+    # Session start fee (USD): charged once when a chat or embeddings request
+    # makes the gateway open a new on-chain session, because the model had no
+    # idle session to reuse. Reusing an open session is free, and so are the
+    # sessions the gateway opens itself (warm-pool scale-up, failover, renewal).
+    # The fee is held before the open and charged only if the request is billed;
+    # a failed request gets it back. It draws on staking credit first, then paid
+    # credit, like usage. Set SESSION_OPEN_FEE_USD=0 to disable the fee.
+    SESSION_OPEN_FEE_USD: Decimal = Field(default=Decimal(os.getenv("SESSION_OPEN_FEE_USD", "0.01")))
+    # The fee is waived for an account whose posted usage over the last
+    # SESSION_OPEN_FEE_WAIVER_WINDOW_DAYS days is at least this many USD (paid
+    # and staking credit both count; fees do not). 0 means nobody is waived.
+    SESSION_OPEN_FEE_WAIVER_SPEND_USD: Decimal = Field(default=Decimal(os.getenv("SESSION_OPEN_FEE_WAIVER_SPEND_USD", "5")))
+    SESSION_OPEN_FEE_WAIVER_WINDOW_DAYS: int = Field(default=int(os.getenv("SESSION_OPEN_FEE_WAIVER_WINDOW_DAYS", "30")))
+
     # API Key Encryption
     ENCRYPTION_SECRET_KEY: str = Field(default=os.getenv("ENCRYPTION_SECRET_KEY", "encryption_secret_change_me"))
 

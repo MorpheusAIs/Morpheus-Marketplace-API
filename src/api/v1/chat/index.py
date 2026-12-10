@@ -208,6 +208,7 @@ async def create_chat_completion(
             requested_model=requested_model,
             chat_logger=chat_logger,
             request_id=request_id,
+            ledger_entry_id=ledger_entry_id,
         )
     except asyncio.CancelledError:
         chat_logger.warning(
@@ -229,7 +230,8 @@ async def create_chat_completion(
         await _void_billing_hold(
             user_id=user.id,
             ledger_entry_id=ledger_entry_id,
-            failure_code="session_error",
+            # Refused for the session start fee: unfunded, not a session failure
+            failure_code="insufficient_balance" if isinstance(e, InsufficientBalanceError) else "session_error",
             failure_reason=str(e),
             chat_logger=chat_logger,
         )
@@ -396,8 +398,14 @@ async def _resolve_session(
     requested_model: Optional[str],
     chat_logger,
     request_id: str,
+    ledger_entry_id: Optional[uuid.UUID] = None,
 ) -> str:
-    """Resolve or create a session for the request using the Session Routing Service."""
+    """Resolve or create a session for the request using the Session Routing Service.
+    
+    When the request has to open a new session, the session start fee is held
+    against its usage hold (ledger_entry_id) just before the open. An account
+    that cannot cover the fee gets InsufficientBalanceError and nothing opens.
+    """
 
     chat_logger.info(
         "No session_id in request, routing to session via SessionRoutingService",
@@ -410,7 +418,11 @@ async def _resolve_session(
         routed_session_id = await session_routing_service.route_request(
             user_id=user.id,
             requested_model=requested_model,
-            model_type="LLM"
+            model_type="LLM",
+            before_open=(
+                (lambda: _reserve_session_open_fee(user, ledger_entry_id, chat_logger))
+                if ledger_entry_id is not None else None
+            ),
         )
         chat_logger.info(
             "Session routed successfully",
@@ -418,6 +430,9 @@ async def _resolve_session(
             event_type="session_routing_success",
         )
         return routed_session_id
+    except ChatError:
+        # Already a client-facing error (session start fee not covered)
+        raise
     except NoSessionAvailableError as e:
         raise SessionNotFoundError() from e
     except SessionPoolBusyError as e:
@@ -442,6 +457,35 @@ async def _resolve_session(
         raise SessionCreationError(
             message=f"Error handling session: {e}",
         ) from e
+
+
+async def _reserve_session_open_fee(user: User, ledger_entry_id: uuid.UUID, chat_logger) -> None:
+    """Hold the session start fee before a new session is opened for this request.
+    
+    No-op when the fee is disabled or waived for the account. The fee follows
+    the usage hold from here: charged when the request is billed, given back
+    when it is voided.
+    
+    Raises:
+        InsufficientBalanceError: the balance cannot cover the fee.
+    """
+    async with get_db() as db:
+        fee = await billing_service.reserve_session_open_fee(db, user.id, ledger_entry_id)
+    
+    if not fee.success:
+        raise InsufficientBalanceError(
+            message="Insufficient credits for the session start fee",
+            available_balance=str(fee.available_balance),
+            estimated_cost=str(fee.fee),
+        )
+    
+    if fee.charged or fee.waived:
+        chat_logger.info(
+            "Session start fee waived" if fee.waived else "Session start fee held",
+            fee=None if fee.waived else str(fee.fee),
+            waived=fee.waived,
+            event_type="session_open_fee_reserved",
+        )
 
 
 async def _create_billing_hold(
