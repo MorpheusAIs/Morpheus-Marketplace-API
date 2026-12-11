@@ -420,11 +420,11 @@ async def _check_rate_limits(
 
 
 async def _reserve_session_open_fee(user: User, ledger_entry_id: uuid.UUID, embeddings_logger) -> None:
-    """Hold the session start fee before a new session is opened for this request.
+    """Add the session start fee to the request's usage hold before a new session is opened.
     
-    No-op when the fee is disabled or waived for the account. The fee follows
-    the usage hold from here: charged when the request is billed, given back
-    when it is voided.
+    No-op when the fee is disabled or waived for the account. The fee is part
+    of the usage hold from here: charged with the tokens when the request is
+    billed, given back when the hold is voided.
     
     Raises:
         HTTPException: 402 when the balance cannot cover the fee.
