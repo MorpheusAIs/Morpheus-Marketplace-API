@@ -167,9 +167,11 @@ class Settings(BaseSettings):
     # makes the gateway open a new on-chain session, because the model had no
     # idle session to reuse. Reusing an open session is free, and so are the
     # sessions the gateway opens itself (warm-pool scale-up, failover, renewal).
-    # The fee is held before the open and charged only if the request is billed;
-    # a failed request gets it back. It draws on staking credit first, then paid
-    # credit, like usage. Set SESSION_OPEN_FEE_USD=0 to disable the fee.
+    # The fee is added to the request's usage hold before the open and charged
+    # as part of its usage charge (token cost + fee on one ledger row), so only
+    # if the request is billed; a failed request gets it back. It draws on
+    # staking credit first, then paid credit, like usage.
+    # Set SESSION_OPEN_FEE_USD=0 to disable the fee.
     SESSION_OPEN_FEE_USD: Decimal = Field(default=Decimal(os.getenv("SESSION_OPEN_FEE_USD", "0.01")))
     # The fee is waived for an account whose posted usage over the last
     # SESSION_OPEN_FEE_WAIVER_WINDOW_DAYS days is at least this many USD (paid
