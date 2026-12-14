@@ -1,9 +1,10 @@
 """Session start fee: a small charge when a request makes the gateway open a session.
 
-The fee is held just before a request-path open (never on reuse of an idle
-session), charged when the request's usage is billed, and given back when the
-usage hold is voided. An account whose recent usage reaches the waiver
-threshold pays nothing.
+The fee is added to the request's usage hold just before a request-path open
+(never on reuse of an idle session). It is charged as part of the same ledger
+row when the request's usage is billed (token cost + fee), and given back when
+the hold is voided. An account whose recent usage reaches the waiver threshold
+pays nothing.
 
 The ledger and balance are an in-memory fake of src.crud.credits, so the hold,
 charge and void arithmetic runs through the real BillingService.
@@ -36,11 +37,7 @@ from src.schemas.billing import (  # noqa: E402
     UsageVoidRequest,
 )
 from src.services import billing_service as billing_module  # noqa: E402
-from src.services.billing_service import (  # noqa: E402
-    SESSION_OPEN_UNIT_TYPE,
-    BillingService,
-    session_open_fee_entry_id,
-)
+from src.services.billing_service import SESSION_OPEN_UNIT_TYPE, BillingService  # noqa: E402
 from src.services.session_routing_service import SessionPoolBusyError, SessionRoutingService  # noqa: E402
 
 USER_ID = 7
@@ -100,8 +97,8 @@ class FakeCredits:
     async def get_staking_reset_at(self, db, user_id, refresh_date):
         return None
 
-    async def get_usage_spend_since(self, db, user_id, since, exclude_unit_type=None):
-        self.spend_queries.append((since, exclude_unit_type))
+    async def get_usage_spend_since(self, db, user_id, since, fee_unit_type=None):
+        self.spend_queries.append((since, fee_unit_type))
         return self.recent_spend
 
     async def create_ledger_entry(self, db, user_id, entry_type, status, entry_id=None,
@@ -129,7 +126,7 @@ class FakeCredits:
         self.balance.staking_available += staking_delta
 
     # helpers for assertions
-    def fee_entries(self):
+    def with_fee(self):
         return [e for e in self.entries.values() if e.unit_type == SESSION_OPEN_UNIT_TYPE]
 
 
@@ -184,11 +181,11 @@ async def _finalize(service, db, entry_id):
 
 
 # ---------------------------------------------------------------------------
-# Reserving the fee
+# Adding the fee to the usage hold
 # ---------------------------------------------------------------------------
 
 
-async def test_fee_is_held_as_its_own_line_linked_to_the_usage_hold(db, fee_settings):
+async def test_fee_is_added_to_the_request_usage_hold(db, fee_settings):
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
@@ -196,24 +193,19 @@ async def test_fee_is_held_as_its_own_line_linked_to_the_usage_hold(db, fee_sett
         fee = await service.reserve_session_open_fee(db, USER_ID, usage_id)
 
     assert fee.success and fee.charged and not fee.waived
-    fee_entry = credits.entries[fee.ledger_entry_id]
-    assert fee.ledger_entry_id == session_open_fee_entry_id(usage_id)
-    assert fee_entry.entry_type == LedgerEntryType.usage_hold
-    assert fee_entry.status == LedgerStatus.pending
-    assert fee_entry.amount_paid == -FEE and fee_entry.amount_staking == 0
-    assert (fee_entry.unit_type, fee_entry.units, fee_entry.unit_price) == (SESSION_OPEN_UNIT_TYPE, 1, FEE)
-    # Same request, key, model and endpoint as the usage it belongs to
-    assert (fee_entry.request_id, fee_entry.api_key_id) == ("req-1", 3)
-    assert (fee_entry.model_name, fee_entry.model_id) == ("glm-5.3", "0xmodel")
-    assert fee_entry.endpoint == "/v1/chat/completions"
-    # Linked both ways
-    assert fee_entry.related_entry_id == usage_id
-    assert credits.entries[usage_id].related_entry_id == fee_entry.id
-    # Both holds are out of the spendable balance
+    assert fee.ledger_entry_id == usage_id
+    # One row for the request: the hold grew by the fee and records it
+    (entry,) = credits.entries.values()
+    assert entry.entry_type == LedgerEntryType.usage_hold
+    assert entry.status == LedgerStatus.pending
+    assert entry.amount_paid == -(HOLD_ESTIMATE + FEE) and entry.amount_staking == 0
+    assert (entry.unit_type, entry.units, entry.unit_price) == (SESSION_OPEN_UNIT_TYPE, 1, FEE)
+    assert entry.related_entry_id is None
     assert credits.balance.paid_available == Decimal("1") - HOLD_ESTIMATE - FEE
+    assert credits.balance.paid_posted_balance == Decimal("1")
 
 
-async def test_fee_disabled_places_no_hold_and_runs_no_query(db, fee_settings):
+async def test_fee_disabled_changes_nothing_and_runs_no_query(db, fee_settings):
     fee_settings.SESSION_OPEN_FEE_USD = Decimal("0")
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
@@ -222,7 +214,8 @@ async def test_fee_disabled_places_no_hold_and_runs_no_query(db, fee_settings):
         fee = await service.reserve_session_open_fee(db, USER_ID, usage_id)
 
     assert fee.success and not fee.charged and not fee.waived
-    assert credits.fee_entries() == []
+    assert credits.with_fee() == []
+    assert credits.entries[usage_id].amount_paid == -HOLD_ESTIMATE
     assert credits.spend_queries == []
 
 
@@ -247,11 +240,12 @@ async def test_waiver_follows_recent_usage(db, fee_settings, recent_spend, waive
     assert fee.success
     assert fee.waived is waived
     assert fee.charged is (not waived)
-    assert len(credits.fee_entries()) == (0 if waived else 1)
-    # Usage over the trailing 30 days, with fee lines left out of the total
-    (since, exclude_unit_type), = credits.spend_queries
+    assert len(credits.with_fee()) == (0 if waived else 1)
+    assert credits.entries[usage_id].amount_paid == -HOLD_ESTIMATE - (Decimal("0") if waived else FEE)
+    # Usage over the trailing 30 days, with recorded fees left out of the total
+    (since, fee_unit_type), = credits.spend_queries
     assert before - timedelta(days=30) <= since <= datetime.utcnow() - timedelta(days=30)
-    assert exclude_unit_type == SESSION_OPEN_UNIT_TYPE
+    assert fee_unit_type == SESSION_OPEN_UNIT_TYPE
 
 
 async def test_waiver_threshold_zero_waives_nobody(db, fee_settings):
@@ -277,12 +271,13 @@ async def test_fee_refused_when_balance_cannot_cover_it(db, fee_settings):
     assert not fee.success and fee.error == "insufficient_balance"
     assert not fee.charged
     assert Decimal(str(fee.available_balance)) == Decimal("0.006")
-    assert credits.fee_entries() == []
-    assert credits.entries[usage_id].related_entry_id is None
-    assert credits.balance.paid_available == Decimal("0.006")  # only the usage hold is out
+    # The hold is untouched, so voiding it gives back exactly what it took
+    entry = credits.entries[usage_id]
+    assert entry.amount_paid == -HOLD_ESTIMATE and entry.unit_type is None
+    assert credits.balance.paid_available == Decimal("0.006")
 
 
-async def test_reserving_twice_holds_one_fee(db, fee_settings):
+async def test_reserving_twice_adds_one_fee(db, fee_settings):
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
@@ -290,9 +285,9 @@ async def test_reserving_twice_holds_one_fee(db, fee_settings):
         first = await service.reserve_session_open_fee(db, USER_ID, usage_id)
         second = await service.reserve_session_open_fee(db, USER_ID, usage_id)
 
-    assert second.success and second.charged
-    assert second.ledger_entry_id == first.ledger_entry_id
-    assert len(credits.fee_entries()) == 1
+    assert first.charged and second.success and second.charged
+    assert Decimal(str(second.fee)) == FEE
+    assert credits.entries[usage_id].amount_paid == -(HOLD_ESTIMATE + FEE)
     assert credits.balance.paid_available == Decimal("1") - HOLD_ESTIMATE - FEE
 
 
@@ -300,11 +295,16 @@ async def test_no_fee_without_a_pending_usage_hold(db, fee_settings):
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
-        fee = await service.reserve_session_open_fee(db, USER_ID, uuid.uuid4())
+        missing = await service.reserve_session_open_fee(db, USER_ID, uuid.uuid4())
+        # A hold that is already billed is not reopened for a fee
+        usage_id = await _usage_hold(service, db)
+        await _finalize(service, db, usage_id)
+        late = await service.reserve_session_open_fee(db, USER_ID, usage_id)
 
-    assert fee.success and not fee.charged
-    assert credits.fee_entries() == []
-    assert credits.balance.paid_available == Decimal("1")
+    assert missing.success and not missing.charged
+    assert late.success and not late.charged
+    assert credits.with_fee() == []
+    assert credits.balance.paid_posted_balance == Decimal("1") - USAGE_COST
 
 
 # ---------------------------------------------------------------------------
@@ -319,11 +319,13 @@ async def test_staker_fee_comes_from_the_staking_allowance_first(db, fee_setting
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
         usage_id = await _usage_hold(service, db)
-        fee = await service.reserve_session_open_fee(db, USER_ID, usage_id)
+        await service.reserve_session_open_fee(db, USER_ID, usage_id)
+        held = (credits.entries[usage_id].amount_staking, credits.entries[usage_id].amount_paid)
         await _finalize(service, db, usage_id)
 
-    fee_entry = credits.entries[fee.ledger_entry_id]
-    assert (fee_entry.amount_staking, fee_entry.amount_paid) == (-FEE, 0)
+    assert held == (-(HOLD_ESTIMATE + FEE), 0)
+    entry = credits.entries[usage_id]
+    assert (entry.amount_staking, entry.amount_paid) == (-(USAGE_COST + FEE), 0)
     assert credits.balance.staking_available == Decimal("0.72") - USAGE_COST - FEE
     assert credits.balance.paid_posted_balance == Decimal("2")
 
@@ -335,10 +337,18 @@ async def test_staker_with_overage_pays_the_rest_of_the_fee_from_paid_credit(db,
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
         usage_id = await _usage_hold(service, db)  # takes 0.002 of the allowance
-        fee = await service.reserve_session_open_fee(db, USER_ID, usage_id)
+        await service.reserve_session_open_fee(db, USER_ID, usage_id)
+        held = (credits.entries[usage_id].amount_staking, credits.entries[usage_id].amount_paid)
+        await _finalize(service, db, usage_id)
 
-    fee_entry = credits.entries[fee.ledger_entry_id]
-    assert (fee_entry.amount_staking, fee_entry.amount_paid) == (Decimal("-0.004"), Decimal("-0.006"))
+    # Hold: 0.002 + 0.004 of the fee from staking, the other 0.006 of the fee from paid
+    assert held == (Decimal("-0.006"), Decimal("-0.006"))
+    # Charge of 0.0115: the 0.006 allowance first, the rest from paid credit
+    entry = credits.entries[usage_id]
+    assert (entry.amount_staking, entry.amount_paid) == (Decimal("-0.006"), Decimal("-0.0055"))
+    assert credits.balance.staking_available == 0
+    assert credits.balance.paid_posted_balance == Decimal("2") - Decimal("0.0055")
+    assert credits.balance.paid_pending_holds == 0
 
 
 async def test_staker_without_overage_is_refused_when_the_allowance_is_short(db, fee_settings):
@@ -353,31 +363,32 @@ async def test_staker_without_overage_is_refused_when_the_allowance_is_short(db,
 
     # Paid credit is not touched when overage is off
     assert not fee.success and fee.error == "insufficient_balance"
-    assert credits.fee_entries() == []
+    assert credits.with_fee() == []
+    assert credits.balance.paid_available == Decimal("2")
 
 
 # ---------------------------------------------------------------------------
-# Charged on success, given back on failure
+# Charged on success as one line, given back on failure
 # ---------------------------------------------------------------------------
 
 
-async def test_fee_is_charged_when_the_request_is_billed(db, fee_settings):
+async def test_billed_request_is_one_line_of_token_cost_plus_fee(db, fee_settings):
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
         usage_id = await _usage_hold(service, db)
-        fee = await service.reserve_session_open_fee(db, USER_ID, usage_id)
+        await service.reserve_session_open_fee(db, USER_ID, usage_id)
         finalized = await _finalize(service, db, usage_id)
 
     assert finalized.success
-    usage_entry = credits.entries[usage_id]
-    fee_entry = credits.entries[fee.ledger_entry_id]
-    # Usage row is the token charge only; the fee is a separate posted line
-    assert usage_entry.entry_type == LedgerEntryType.usage_charge
-    assert usage_entry.amount_paid == -USAGE_COST
-    assert fee_entry.entry_type == LedgerEntryType.usage_charge
-    assert fee_entry.status == LedgerStatus.posted
-    assert fee_entry.amount_paid == -FEE
+    assert Decimal(str(finalized.amount_total)) == -(USAGE_COST + FEE)
+    (entry,) = credits.entries.values()
+    assert entry.entry_type == LedgerEntryType.usage_charge
+    assert entry.status == LedgerStatus.posted
+    assert entry.amount_paid == -(USAGE_COST + FEE)  # e.g. 0.0015 + 0.01 = 0.0115
+    # The fee stays readable on the row, beside the token counts and prices
+    assert (entry.unit_type, entry.units, entry.unit_price) == (SESSION_OPEN_UNIT_TYPE, 1, FEE)
+    assert (entry.tokens_input, entry.tokens_output) == (100, 200)
     assert credits.balance.paid_posted_balance == Decimal("1") - USAGE_COST - FEE
     assert credits.balance.paid_pending_holds == 0
 
@@ -387,17 +398,17 @@ async def test_fee_is_given_back_when_the_request_fails(db, fee_settings):
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
         usage_id = await _usage_hold(service, db)
-        fee = await service.reserve_session_open_fee(db, USER_ID, usage_id)
+        await service.reserve_session_open_fee(db, USER_ID, usage_id)
         voided = await service.void_usage(db, USER_ID, UsageVoidRequest(
             ledger_entry_id=usage_id, failure_code="502", failure_reason="Request failed",
         ))
 
     assert voided.voided
-    fee_entry = credits.entries[fee.ledger_entry_id]
-    assert fee_entry.status == LedgerStatus.voided
-    assert fee_entry.entry_type == LedgerEntryType.usage_hold
-    assert fee_entry.amount_paid == 0
-    assert fee_entry.failure_code == "502"
+    (entry,) = credits.entries.values()
+    assert entry.status == LedgerStatus.voided
+    assert entry.entry_type == LedgerEntryType.usage_hold
+    assert entry.amount_paid == 0
+    assert entry.failure_code == "502"
     assert credits.balance.paid_posted_balance == Decimal("1")
     assert credits.balance.paid_pending_holds == 0
 
@@ -422,39 +433,68 @@ async def test_finalizing_twice_charges_the_fee_once(db, fee_settings):
         usage_id = await _usage_hold(service, db)
         await service.reserve_session_open_fee(db, USER_ID, usage_id)
         await _finalize(service, db, usage_id)
-        await _finalize(service, db, usage_id)
+        again = await _finalize(service, db, usage_id)
 
+    assert Decimal(str(again.amount_total)) == -(USAGE_COST + FEE)
     assert credits.balance.paid_posted_balance == Decimal("1") - USAGE_COST - FEE
     assert credits.balance.paid_pending_holds == 0
 
 
-async def test_request_that_reused_a_session_has_no_fee_line(db, fee_settings):
+async def test_request_that_reused_a_session_is_charged_tokens_only(db, fee_settings):
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
         usage_id = await _usage_hold(service, db)
-        await _finalize(service, db, usage_id)
+        finalized = await _finalize(service, db, usage_id)
 
-    assert credits.fee_entries() == []
-    assert len(credits.entries) == 1
+    (entry,) = credits.entries.values()
+    assert Decimal(str(finalized.amount_total)) == -USAGE_COST
+    assert entry.amount_paid == -USAGE_COST and entry.unit_type is None
     assert credits.balance.paid_posted_balance == Decimal("1") - USAGE_COST
 
 
-async def test_a_fee_failure_never_undoes_the_usage_charge(db, fee_settings):
+async def test_a_unit_priced_row_of_another_kind_is_not_charged_a_fee(db, fee_settings):
+    """Only unit_type "session_open" adds to the token cost at finalize."""
     credits = FakeCredits(FakeBalance(paid=Decimal("1")))
     service = BillingService(pricing_service=_pricing())
     with _use(credits):
         usage_id = await _usage_hold(service, db)
-        await service.reserve_session_open_fee(db, USER_ID, usage_id)
-        with patch.object(service, "settle_fixed_hold", AsyncMock(side_effect=RuntimeError("db down"))):
-            finalized = await _finalize(service, db, usage_id)
+        entry = credits.entries[usage_id]
+        entry.unit_type, entry.units, entry.unit_price = "video_second", Decimal("5"), Decimal("0.10")
+        await _finalize(service, db, usage_id)
 
-    assert finalized.success
-    assert credits.entries[usage_id].status == LedgerStatus.posted
-    # The fee hold stays pending for the stale-hold cleanup to void
-    (fee_entry,) = credits.fee_entries()
-    assert fee_entry.status == LedgerStatus.pending
-    db.rollback.assert_awaited()
+    assert credits.entries[usage_id].amount_paid == -USAGE_COST
+
+
+# ---------------------------------------------------------------------------
+# Waiver spend query
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "charged, fees, spend",
+    [
+        (Decimal("-5.51"), Decimal("0.02"), Decimal("5.49")),  # two fees taken out
+        (Decimal("-5.00"), None, Decimal("5.00")),             # no row carries a fee
+        (None, None, Decimal("0")),                            # no usage at all
+    ],
+)
+async def test_spend_query_leaves_recorded_fees_out(charged, fees, spend):
+    from sqlalchemy.dialects import postgresql
+    from src.crud import credits as credits_crud
+
+    result = MagicMock()
+    result.one.return_value = SimpleNamespace(charged=charged, fees=fees)
+    db = MagicMock(execute=AsyncMock(return_value=result))
+    since = datetime(2026, 11, 11)
+
+    total = await credits_crud.get_usage_spend_since(db, USER_ID, since, fee_unit_type=SESSION_OPEN_UNIT_TYPE)
+
+    assert total == spend
+    sql = str(db.execute.await_args.args[0].compile(dialect=postgresql.dialect()))
+    assert "FILTER (WHERE credits_ledger.unit_type =" in sql
+    assert "credits_ledger.created_at >=" in sql
+    assert "credits_ledger.status =" in sql and "credits_ledger.entry_type =" in sql
 
 
 # ---------------------------------------------------------------------------
