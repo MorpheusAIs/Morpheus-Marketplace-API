@@ -753,6 +753,9 @@ async def update_ledger_entry(
     endpoint: Optional[str] = None,
     failure_code: Optional[str] = None,
     failure_reason: Optional[str] = None,
+    unit_type: Optional[str] = None,
+    units: Optional[Decimal] = None,
+    unit_price: Optional[Decimal] = None,
     auto_commit: bool = True,
 ) -> CreditLedger:
     """
@@ -790,6 +793,12 @@ async def update_ledger_entry(
         entry.failure_code = failure_code
     if failure_reason is not None:
         entry.failure_reason = failure_reason
+    if unit_type is not None:
+        entry.unit_type = unit_type
+    if units is not None:
+        entry.units = units
+    if unit_price is not None:
+        entry.unit_price = unit_price
     
     entry.updated_at = datetime.utcnow()
     
@@ -938,3 +947,41 @@ async def get_monthly_spending(
     
     # Convert to list of tuples
     return [(int(row.month), row.total or Decimal("0"), row.count or 0) for row in rows]
+
+
+async def get_usage_spend_since(
+    db: AsyncSession,
+    user_id: int,
+    since: datetime,
+    fee_unit_type: Optional[str] = None,
+) -> Decimal:
+    """
+    Total posted usage charged to a user since *since*, as a positive USD amount.
+
+    Paid and staking credit both count. On rows whose unit_type equals
+    *fee_unit_type* the recorded fee (units * unit_price) is left out, so a
+    session start fee never counts as usage; the rest of the row still does.
+
+    Args:
+        since: Naive UTC, like the created_at column.
+    """
+    conditions = [
+        CreditLedger.user_id == user_id,
+        CreditLedger.status == LedgerStatus.posted,
+        CreditLedger.entry_type == LedgerEntryType.usage_charge,
+        CreditLedger.created_at >= since,
+    ]
+    columns = [func.sum(CreditLedger.amount_paid + CreditLedger.amount_staking).label("charged")]
+    if fee_unit_type is not None:
+        columns.append(
+            func.sum(
+                func.coalesce(CreditLedger.units, 1) * func.coalesce(CreditLedger.unit_price, 0)
+            ).filter(CreditLedger.unit_type == fee_unit_type).label("fees")
+        )
+
+    row = (await db.execute(select(*columns).where(*conditions))).one()
+    # Charges are stored negative
+    spend = -(row.charged or Decimal("0"))
+    if fee_unit_type is not None:
+        spend -= row.fees or Decimal("0")
+    return spend

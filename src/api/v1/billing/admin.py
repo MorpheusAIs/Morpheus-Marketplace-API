@@ -2,7 +2,7 @@
 Admin billing API endpoints.
 Protected by X-Admin-Secret header. Served on /admin/docs Swagger page.
 """
-from fastapi import APIRouter, Depends, HTTPException, status, Query, Header
+from fastapi import APIRouter, Depends, HTTPException, status, Path, Query, Header
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from decimal import Decimal
@@ -33,7 +33,7 @@ from ....core.logging_config import get_api_logger
 from ....utils.error_sanitizer import sanitize_error_message
 from ....core.config import settings
 from ....services.cache_service import cache_service
-from ....services.coinbase_checkouts_service import coinbase_checkouts_service
+from ....services.coinbase_checkouts_service import CHECKOUT_ID_PATTERN, coinbase_checkouts_service
 
 logger = get_api_logger()
 
@@ -466,7 +466,7 @@ async def list_payment_links(
 
 @admin_router.post("/payment-links/{payment_link_id}/deactivate", response_model=PaymentLinkResponse, tags=["Payment Links"])
 async def deactivate_payment_link(
-    payment_link_id: str,
+    payment_link_id: str = Path(..., pattern=CHECKOUT_ID_PATTERN, description="Payment link ID"),
     current_user: User = Depends(get_current_user),
     _admin_verified: bool = Depends(verify_billing_admin_secret),
 ):

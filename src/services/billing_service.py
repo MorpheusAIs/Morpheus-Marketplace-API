@@ -3,7 +3,7 @@ Billing service layer for credit operations.
 Implements business logic for holds, finalization, voiding, staking refresh, and refunds.
 """
 from typing import Optional, Tuple
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
 from decimal import Decimal
 import uuid
 
@@ -14,6 +14,7 @@ from src.db.models import CreditLedger, CreditAccountBalance, LedgerStatus, Ledg
 from src.crud import credits as credits_crud
 from src.schemas.billing import (
     UsageHoldRequest, UsageHoldResponse, FixedHoldRequest,
+    SessionOpenFeeResponse,
     UsageFinalizeRequest, UsageFinalizeResponse,
     UsageVoidRequest, UsageVoidResponse,
     RefundRequest, RefundResponse,
@@ -21,9 +22,15 @@ from src.schemas.billing import (
     StakingRefreshResponse,
 )
 from src.services.pricing import get_pricing_service, PricingService
+from src.core.config import settings
 from src.core.logging_config import get_core_logger
 
 logger = get_core_logger()
+
+# A usage row that includes a session start fee carries unit_type
+# "session_open", units = 1 and unit_price = the fee. Its amount is the token
+# cost plus that fee.
+SESSION_OPEN_UNIT_TYPE = "session_open"
 
 
 class BillingService:
@@ -311,6 +318,23 @@ class BillingService:
         entry_fields are the usage columns stored on the ledger row
         (model, endpoint, tokens or units...). Shared by token and fixed holds.
         """
+        # A hold reserves credit, so its amount is never negative.
+        if amount < 0:
+            logger.error(
+                "Refusing a usage hold with a negative amount",
+                event_type="usage_hold_invalid_amount",
+                user_id=user_id,
+                request_id=request_id,
+                ledger_entry_id=str(ledger_entry_id),
+                estimated_cost=str(amount),
+                **(log_fields or {}),
+            )
+            return UsageHoldResponse(
+                success=False,
+                error="invalid_hold_amount",
+                estimated_cost=amount,
+            )
+        
         # FOR UPDATE: lock the balance row to prevent concurrent workers from
         # both passing the sufficiency check and creating holds that exceed
         # available funds.  The lock is held until the commit at the end.
@@ -329,6 +353,7 @@ class BillingService:
                 estimated_cost=str(amount),
                 is_staker=balance.is_staker,
                 allow_overage=balance.allow_overage,
+                **(log_fields or {}),
             )
             return UsageHoldResponse(
                 success=False,
@@ -483,6 +508,160 @@ class BillingService:
             ),
         )
     
+    # === Session start fee ===
+
+    async def reserve_session_open_fee(
+        self,
+        db: AsyncSession,
+        user_id: int,
+        usage_ledger_entry_id: uuid.UUID,
+    ) -> SessionOpenFeeResponse:
+        """
+        Add the session start fee to the usage hold of a request that is about
+        to open a new on-chain session. Call it after the open gates pass and
+        before the open.
+        
+        The fee is part of the request's own ledger row, not a line of its
+        own: the hold grows by the fee, and the row records it as unit_type
+        "session_open", units 1, unit_price = the fee. finalize_usage then
+        charges token cost + fee in one transaction, and void_usage gives the
+        whole hold back. So the fee is charged once per billed request, and
+        never for a request that fails.
+        
+        Nothing changes when the fee is disabled (SESSION_OPEN_FEE_USD = 0) or
+        the account's recent usage waives it. Idempotent per usage hold.
+        
+        Returns success=False with error "insufficient_balance" when the
+        balance cannot cover the fee on top of the hold; the caller must then
+        not open.
+        """
+        fee = settings.SESSION_OPEN_FEE_USD
+        if fee <= 0:
+            return SessionOpenFeeResponse(success=True)
+        
+        if await self._session_open_fee_waived(db, user_id):
+            logger.info(
+                "Session start fee waived",
+                event_type="session_open_fee_waived",
+                user_id=user_id,
+                ledger_entry_id=str(usage_ledger_entry_id),
+            )
+            return SessionOpenFeeResponse(success=True, waived=True)
+        
+        # FOR UPDATE on the hold, then the balance: the same lock order as
+        # finalize and void, so the fee cannot race either of them.
+        usage_hold = await credits_crud.get_ledger_entry_by_id(db, usage_ledger_entry_id, for_update=True)
+        if (
+            not usage_hold
+            or usage_hold.user_id != user_id
+            or usage_hold.status != LedgerStatus.pending
+            or usage_hold.entry_type != LedgerEntryType.usage_hold
+        ):
+            # No pending hold to carry the fee: charge nothing.
+            logger.error(
+                "No pending usage hold for session start fee",
+                event_type="session_open_fee_no_hold",
+                user_id=user_id,
+                ledger_entry_id=str(usage_ledger_entry_id),
+            )
+            return SessionOpenFeeResponse(success=True)
+        
+        if usage_hold.unit_type == SESSION_OPEN_UNIT_TYPE:
+            # Already on this hold
+            return SessionOpenFeeResponse(
+                success=True,
+                charged=True,
+                ledger_entry_id=usage_hold.id,
+                fee=usage_hold.unit_price,
+            )
+        
+        balance = await credits_crud.get_or_create_balance(db, user_id, for_update=True)
+        available, staking_part, paid_part = self._compute_spending_split(balance, fee)
+        
+        if available < fee:
+            logger.warning(
+                "Insufficient balance for session start fee",
+                event_type="insufficient_balance",
+                user_id=user_id,
+                request_id=usage_hold.request_id,
+                ledger_entry_id=str(usage_hold.id),
+                available=str(available),
+                estimated_cost=str(fee),
+                is_staker=balance.is_staker,
+                allow_overage=balance.allow_overage,
+                unit_type=SESSION_OPEN_UNIT_TYPE,
+                model_name=usage_hold.model_name,
+                endpoint=usage_hold.endpoint,
+            )
+            return SessionOpenFeeResponse(
+                success=False,
+                error="insufficient_balance",
+                fee=fee,
+                available_balance=available,
+            )
+        
+        # Grow the hold by the fee (hold amounts are negative) and record it
+        usage_hold = await credits_crud.update_ledger_entry(
+            db=db,
+            entry=usage_hold,
+            amount_paid=usage_hold.amount_paid - paid_part,
+            amount_staking=usage_hold.amount_staking - staking_part,
+            unit_type=SESSION_OPEN_UNIT_TYPE,
+            units=Decimal("1"),
+            unit_price=fee,
+            auto_commit=False,
+        )
+        await credits_crud.update_balance(
+            db=db,
+            user_id=user_id,
+            paid_holds_delta=-paid_part,
+            staking_delta=-staking_part,
+            auto_commit=False,
+            ensure_exists=False,   # row already locked above (for_update)
+            return_balance=False,  # result is discarded
+        )
+        await db.commit()
+        await db.refresh(usage_hold)
+        
+        logger.info(
+            "Session start fee added to usage hold",
+            event_type="session_open_fee_held",
+            user_id=user_id,
+            request_id=usage_hold.request_id,
+            ledger_entry_id=str(usage_hold.id),
+            fee=str(fee),
+            paid_hold=str(paid_part),
+            staking_hold=str(staking_part),
+            model_name=usage_hold.model_name,
+            endpoint=usage_hold.endpoint,
+        )
+        
+        return SessionOpenFeeResponse(
+            success=True,
+            charged=True,
+            ledger_entry_id=usage_hold.id,
+            fee=fee,
+            available_balance=available,
+        )
+    
+    async def _session_open_fee_waived(self, db: AsyncSession, user_id: int) -> bool:
+        """Whether the account's posted usage over the waiver window reaches the threshold."""
+        threshold = settings.SESSION_OPEN_FEE_WAIVER_SPEND_USD
+        if threshold <= 0:
+            return False
+        since = datetime.utcnow() - timedelta(days=settings.SESSION_OPEN_FEE_WAIVER_WINDOW_DAYS)
+        spend = await credits_crud.get_usage_spend_since(
+            db, user_id, since, fee_unit_type=SESSION_OPEN_UNIT_TYPE
+        )
+        return spend >= threshold
+    
+    @staticmethod
+    def _session_open_fee_on(entry: CreditLedger) -> Decimal:
+        """The session start fee carried by a usage row (0 when it has none)."""
+        if getattr(entry, "unit_type", None) != SESSION_OPEN_UNIT_TYPE:
+            return Decimal("0")
+        return (entry.unit_price or Decimal("0")) * (entry.units or Decimal("1"))
+    
     async def finalize_usage(
         self,
         db: AsyncSession,
@@ -538,7 +717,10 @@ class BillingService:
             db=db,
         )
         
-        total_cost = usage_cost.total_cost
+        # A request that opened a session also pays the session start fee
+        # that reserve_session_open_fee put on this hold.
+        session_open_fee = self._session_open_fee_on(hold_entry)
+        total_cost = usage_cost.total_cost + session_open_fee
         input_price_per_million = usage_cost.input_price_per_million
         output_price_per_million = usage_cost.output_price_per_million
         
@@ -602,7 +784,20 @@ class BillingService:
             total_cost=str(total_cost),
             paid_charge=str(paid_charge),
             staking_charge=str(staking_charge),
+            session_open_fee=str(session_open_fee),
         )
+        if session_open_fee:
+            logger.info(
+                "Session start fee charged",
+                event_type="session_open_fee_charged",
+                user_id=user_id,
+                ledger_entry_id=str(hold_entry.id),
+                request_id=hold_entry.request_id,
+                model_name=hold_entry.model_name,
+                fee=str(session_open_fee),
+                usage_cost=str(usage_cost.total_cost),
+                total_cost=str(total_cost),
+            )
         
         return UsageFinalizeResponse(
             ledger_entry_id=hold_entry.id,

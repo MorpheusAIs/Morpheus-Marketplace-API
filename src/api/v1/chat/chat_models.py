@@ -135,7 +135,11 @@ class ChatCompletionRequest(BaseModel):
     n: Optional[int] = 1
     stream: Optional[bool] = False
     stop: Optional[Union[str, List[str]]] = None
-    max_tokens: Optional[int] = None
+    max_tokens: Optional[int] = Field(
+        None,
+        ge=0,
+        description="Upper bound on the generated tokens. A negative value is refused.",
+    )
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
     tools: Optional[List[Tool]] = None

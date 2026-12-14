@@ -3,7 +3,7 @@ Coinbase Business Payment Link billing endpoints.
 Authenticated user endpoints for creating payment links and checking status.
 """
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Path, status
 
 from ....db.models import User
 from ....dependencies import get_current_user
@@ -13,7 +13,7 @@ from ....schemas.payment_link import (
 )
 from ....core.logging_config import get_api_logger
 from ....utils.error_sanitizer import sanitize_error_message
-from ....services.coinbase_checkouts_service import coinbase_checkouts_service
+from ....services.coinbase_checkouts_service import CHECKOUT_ID_PATTERN, coinbase_checkouts_service
 
 logger = get_api_logger()
 
@@ -76,7 +76,7 @@ async def create_payment_link(
 
 @router.get("/payment-links/{payment_link_id}", response_model=PaymentLinkResponse)
 async def get_payment_link(
-    payment_link_id: str,
+    payment_link_id: str = Path(..., pattern=CHECKOUT_ID_PATTERN, description="Payment link ID"),
     current_user: User = Depends(get_current_user),
 ):
     """

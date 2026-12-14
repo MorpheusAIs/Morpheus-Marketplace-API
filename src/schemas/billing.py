@@ -216,6 +216,9 @@ class UsageEntryResponse(BaseModel):
     amount_total: DecimalStr
     request_id: Optional[str] = None
     api_key_id: Optional[int] = None
+    # Null for plain token usage. "session_open" means the amount includes a
+    # session start fee, because the request opened a new session.
+    unit_type: Optional[str] = None
     
     model_config = ConfigDict(from_attributes=True)
 
@@ -319,8 +322,8 @@ class UsageHoldRequest(BaseModel):
     """Internal request to create a usage hold."""
     ledger_entry_id: uuid.UUID  # Pre-generated ID for the ledger entry
     request_id: str  # Trace ID for logging/debugging
-    estimated_input_tokens: int
-    estimated_output_tokens: int = 500  # Default estimate
+    estimated_input_tokens: int = Field(..., ge=0)
+    estimated_output_tokens: int = Field(500, ge=0)  # Default estimate
     api_key_id: Optional[int] = None
     model_name: Optional[str] = None  # Human-readable model name
     model_id: Optional[str] = None  # Hex32 blockchain model identifier
@@ -349,6 +352,17 @@ class UsageHoldResponse(BaseModel):
     estimated_cost: Optional[DecimalStr] = None
     available_balance: Optional[DecimalStr] = None
     success: bool
+    error: Optional[str] = None
+
+
+class SessionOpenFeeResponse(BaseModel):
+    """Internal response from adding the session start fee to a usage hold before an open."""
+    success: bool  # False only when the balance cannot cover the fee
+    charged: bool = False  # The fee is on the request's usage hold
+    waived: bool = False  # The account's recent usage waives the fee
+    ledger_entry_id: Optional[uuid.UUID] = None  # The usage hold that carries the fee
+    fee: Optional[DecimalStr] = None
+    available_balance: Optional[DecimalStr] = None
     error: Optional[str] = None
 
 

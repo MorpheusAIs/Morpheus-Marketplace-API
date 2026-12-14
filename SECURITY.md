@@ -1,35 +1,30 @@
-# Security Policy
+# Security
 
-## Reporting a vulnerability
+Report suspected vulnerabilities privately. Do not open a public GitHub issue, pull request, or discussion for a suspected vulnerability.
 
-Report suspected vulnerabilities in this repository or in the hosted Morpheus Marketplace API privately.
+## Reporting
 
-Email [security@mor.org](mailto:security@mor.org).
+- Preferred: use GitHub private vulnerability reporting. Open the Security tab of this repository and choose Report a vulnerability, or use https://github.com/MorpheusAIs/Morpheus-Marketplace-API/security/advisories/new.
+- Fallback: if the Report a vulnerability button is not available to you, email security@mor.org.
+- Exposed credentials (leaked keys or tokens): report through the same private channels. Rotate the credential first. Do not publish an advisory or open a public issue that includes the credential value.
 
-Do not open a public GitHub issue, pull request, or discussion for a suspected vulnerability. Do not include live credentials, customer data, or proof-of-concept traffic against production.
+Include:
 
-Please include:
+- Affected repo, endpoint, version, or commit.
+- Impact.
+- Steps to reproduce.
+- Whether you have already seen it used.
 
-- What is affected (host, endpoint, version, or commit)
-- Impact
-- Steps to reproduce, or a minimal description of the issue
-- Whether you have already seen it used against the service
+Do not include live credentials, customer data, or proof-of-concept traffic against production. Do not conduct denial of service or social engineering.
 
-We will acknowledge the report and follow up with a fix path. Please give us time to investigate before any public write-up.
+## What happens next
 
-## Scope
+We will acknowledge the report and follow up with a fix path. Please give us time to investigate before any public write-up. Valid reports of vulnerabilities in released code become private GitHub security advisories; the advisory is published when the fix ships.
 
-In scope:
+Supported version: latest release on main. Fixes land on dev and are promoted to main.
 
-- This repository
-- The hosted API it deploys: `api.mor.org` and `api.dev.mor.org`
+Reports for this repository are welcome but are not covered by the [Morpheus bug bounty](https://github.com/MorpheusAIs/Docs/blob/main/Security%20Audit%20Reports/Bug%20Bounty%20Program.md), which covers smart contracts only.
 
-Out of scope (report those to their own projects):
+Known issues: [known-issues registry](https://github.com/MorpheusAIs/Docs/blob/main/Security%20Audit%20Reports/KNOWN_ISSUES.md). Reports that repeat a listed issue are closed with a reference to its ID.
 
-- Third-party model providers
-- Morpheus smart contracts and the proxy-router node ([Morpheus-Lumerin-Node](https://github.com/MorpheusAIs/Morpheus-Lumerin-Node))
-- The web app ([Morpheus-Marketplace-APP](https://github.com/MorpheusAIs/Morpheus-Marketplace-APP))
-
-## Supported versions
-
-Security fixes land on `dev`, then maintainers promote them through `test` to `main`. Production is the `main` image. Older image tags are not maintained as separate release lines.
+Acknowledgement target: 3 business days.
