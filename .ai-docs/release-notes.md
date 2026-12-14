@@ -22,10 +22,10 @@ These settings ensure that when a promote or Release PR is merged with a merge c
 
 1. A maintainer merges a promote or Release PR using a **merge commit** (with the settings above). The merge commit message becomes `PR_TITLE`, a blank line, then `PR_BODY`.
 2. The Create-Release job in `.github/workflows/build.yml` triggers after a successful deploy on push to `test` (pre-release) or `main` (release). It does not run on pushes to `dev`.
-3. The job writes a file `release-notes.md` containing the heading `## 📝 Release Notes` followed by `git log -1 --pretty=format:%B` of the pushed commit (the merge commit).
+3. The job writes `$RUNNER_TEMP/release-notes.md` containing the heading `## 📝 Release Notes` followed by `git log -1 --pretty=format:%B` of the pushed commit (the merge commit).
 4. The job runs:
    ```
-   gh release create "$TAG" --target "$GITHUB_SHA" --notes-file release-notes.md
+   gh release create "$TAG" --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/release-notes.md"
    ```
    It adds `--prerelease` unless the ref is `main`.
 5. Tag naming: `vX.Y.Z` on `main`; `vX.Y.N-test` on `test` where N is the number of non-merge commits since the merge-base with `main`.
