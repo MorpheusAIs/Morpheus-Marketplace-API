@@ -86,9 +86,11 @@ class TokenEstimationService:
             tools_text = json.dumps(request_body["tools"])
             input_tokens += len(tools_text) // CHARS_PER_TOKEN
         
-        # Get max_tokens from request or use default
+        # Get max_tokens from request or use default. The estimate sizes the
+        # billing hold, so it is never negative: a value that is not a
+        # positive whole number counts as not set.
         max_tokens = request_body.get("max_tokens")
-        if max_tokens is not None:
+        if isinstance(max_tokens, int) and not isinstance(max_tokens, bool) and max_tokens > 0:
             output_tokens = max_tokens
         else:
             output_tokens = DEFAULT_MAX_TOKENS["LLM"]

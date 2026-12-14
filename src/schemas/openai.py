@@ -139,7 +139,7 @@ class ChatCompletionRequest(BaseModel):
     n: Optional[int] = 1
     stream: Optional[bool] = True
     stop: Optional[Union[str, List[str]]] = None
-    max_tokens: Optional[int] = None
+    max_tokens: Optional[int] = Field(None, ge=0)
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
     logit_bias: Optional[Dict[str, float]] = None

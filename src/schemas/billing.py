@@ -322,8 +322,8 @@ class UsageHoldRequest(BaseModel):
     """Internal request to create a usage hold."""
     ledger_entry_id: uuid.UUID  # Pre-generated ID for the ledger entry
     request_id: str  # Trace ID for logging/debugging
-    estimated_input_tokens: int
-    estimated_output_tokens: int = 500  # Default estimate
+    estimated_input_tokens: int = Field(..., ge=0)
+    estimated_output_tokens: int = Field(500, ge=0)  # Default estimate
     api_key_id: Optional[int] = None
     model_name: Optional[str] = None  # Human-readable model name
     model_id: Optional[str] = None  # Hex32 blockchain model identifier
