@@ -6,6 +6,7 @@ checkouts via the Coinbase Business REST API.
 
 API Reference: https://docs.cdp.coinbase.com/api-reference/business-api/rest-api/checkouts/introduction
 """
+import re
 from typing import Optional, Dict, Any
 
 import httpx
@@ -20,6 +21,21 @@ CHECKOUTS_PATH = f"{CDP_PATH_PREFIX}/api/v1/checkouts"
 
 # Default timeout for API calls (seconds)
 DEFAULT_TIMEOUT = 30.0
+
+# A checkout ID is one path segment of the Checkouts API route.
+CHECKOUT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+_CHECKOUT_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
+class InvalidCheckoutIdError(Exception):
+    """The value is not a well-formed checkout ID."""
+
+
+def _checkout_id(value: Any) -> str:
+    """Return the checkout ID, or raise when it is not well-formed."""
+    if not isinstance(value, str) or not _CHECKOUT_ID_RE.fullmatch(value):
+        raise InvalidCheckoutIdError("Invalid checkout ID")
+    return value
 
 
 class CoinbaseCheckoutsService:
@@ -153,7 +169,7 @@ class CoinbaseCheckoutsService:
         Returns:
             Checkout details
         """
-        path = f"{CHECKOUTS_PATH}/{id}"
+        path = f"{CHECKOUTS_PATH}/{_checkout_id(id)}"
         headers = get_auth_headers("GET", path)
 
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:
@@ -175,7 +191,7 @@ class CoinbaseCheckoutsService:
         Returns:
             Updated checkout with DEACTIVATED status
         """
-        path = f"{CHECKOUTS_PATH}/{id}/deactivate"
+        path = f"{CHECKOUTS_PATH}/{_checkout_id(id)}/deactivate"
         headers = get_auth_headers("POST", path)
 
         async with httpx.AsyncClient(timeout=DEFAULT_TIMEOUT) as client:

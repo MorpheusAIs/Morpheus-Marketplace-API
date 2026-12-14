@@ -182,6 +182,46 @@ def remap_provider_upstream_error(status_code: int, response_text: str):
 
 
 
+# A model, bid or session ID is a 32-byte hex value.
+_HEX32_ID_RE = re.compile(r"(?:0x)?[0-9a-fA-F]{64}")
+
+# Characters that have no place in an endpoint path: a query or fragment
+# marker, an escape, a backslash, whitespace or a control character.
+_NON_PATH_CHARS_RE = re.compile(r"[?#%\\\s\x00-\x1f\x7f]")
+
+
+def _hex32_path_id(value: Any, name: str) -> str:
+    """Return value when it is a 32-byte hex ID, else refuse it with a 400."""
+    if not isinstance(value, str) or not _HEX32_ID_RE.fullmatch(value):
+        raise ProxyRouterServiceError(
+            f"Invalid {name}: expected a 32-byte hex ID",
+            status_code=400,
+            error_type="validation_error",
+        )
+    return value
+
+
+def _checked_endpoint(endpoint: str) -> str:
+    """Return the endpoint path without its leading slash, or refuse a malformed one.
+
+    The path is fixed by the calling function and query values go through
+    params, so a well-formed path has plain segments only.
+    """
+    path = endpoint.lstrip("/") if isinstance(endpoint, str) else ""
+    segments = path.split("/")
+    if (
+        not path
+        or _NON_PATH_CHARS_RE.search(path)
+        or any(segment in ("", ".", "..") for segment in segments)
+    ):
+        raise ProxyRouterServiceError(
+            "Invalid proxy router endpoint",
+            status_code=400,
+            error_type="validation_error",
+        )
+    return path
+
+
 async def _execute_request(
     method: str,
     endpoint: str,
@@ -216,6 +256,7 @@ async def _execute_request(
         ProxyRouterServiceError: If the request fails after all retries
     """
     req_logger = logger.bind(request_id=request_id)
+    endpoint_path = _checked_endpoint(endpoint)
     req_logger.info("Executing proxy router request",
                     method=method,
                     endpoint=endpoint,
@@ -229,7 +270,7 @@ async def _execute_request(
     
     # Build full URL
     base_url = settings.PROXY_ROUTER_URL.rstrip('/')
-    url = f"{base_url}/{endpoint.lstrip('/')}"
+    url = f"{base_url}/{endpoint_path}"
     req_logger.debug("Proxy router request URL", url=url)
     
     if json_data:
@@ -430,6 +471,7 @@ async def openSession(
             status_code=400,
             error_type="validation_error"
         )
+    _hex32_path_id(target_model, "model ID")
     
     session_data = {
         "sessionDuration": session_duration,
@@ -498,6 +540,7 @@ async def closeSession(session_id: str) -> Dict[str, Any]:
     Raises:
         ProxyRouterServiceError: If session closure fails (except for already-closed sessions)
     """
+    _hex32_path_id(session_id, "session ID")
     logger.info("Closing proxy router session",
                session_id=session_id,
                event_type="session_close_start")
@@ -581,6 +624,7 @@ async def getSessionStatus(session_id: str) -> Dict[str, Any]:
     Raises:
         ProxyRouterServiceError: If status check fails
     """
+    _hex32_path_id(session_id, "session ID")
     logger.info("Getting session status",
                session_id=session_id,
                event_type="session_status_check_start")
@@ -620,6 +664,7 @@ async def getBidDetails(bid_id: str) -> Dict[str, Any]:
     Raises:
         ProxyRouterServiceError: If getting bid details fails
     """
+    _hex32_path_id(bid_id, "bid ID")
     logger.info("Getting bid details",
                bid_id=bid_id,
                event_type="bid_details_fetch_start")
@@ -670,6 +715,7 @@ async def createBidSession(
     Raises:
         ProxyRouterServiceError: If session creation fails
     """
+    _hex32_path_id(bid_id, "bid ID")
     logger.info("Creating bid session",
                bid_id=bid_id,
                user_id=user_id,
@@ -718,6 +764,8 @@ async def openSessionByBid(
             status_code=400,
             error_type="validation_error",
         )
+
+    _hex32_path_id(bid_id, "bid ID")
 
     logger.info(
         "Opening proxy router session by bid",
@@ -1514,6 +1562,7 @@ async def getRatedBids(model_id: str) -> httpx.Response:
     Raises:
         ProxyRouterServiceError: If the request fails
     """
+    _hex32_path_id(model_id, "model ID")
     logger.info("Getting rated bids for model",
                model_id=model_id,
                event_type="get_rated_bids_start")
