@@ -18,17 +18,11 @@ The `Create-Release` job (line 866-975) creates a GitHub Release **only after**:
 ### Release Creation
 
 ```yaml
-- name: Create GitHub Release (After Successful Deployment)
-  uses: actions/github-script@v7
-  with:
-    github-token: ${{ secrets.GITHUB_TOKEN }}
-    script: |
-      # Creates formal GitHub Release with:
-      # - Tag name (e.g., v1.4.0 or v1.3.5-test)
-      # - Release notes with deployment info
-      # - Links to API docs and health check
-      # - Container image reference
+- name: Create release
+  run: gh release create "$TAG" --target "$GITHUB_SHA" --notes-file release-notes.md  # plus --prerelease unless main
 ```
+
+The release body is the merge commit message of the pushed commit. See [release-notes.md](release-notes.md).
 
 ### Release Types
 
