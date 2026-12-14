@@ -877,10 +877,21 @@ jobs:
           fetch-tags: true
 
       - name: Create release
-        id: create_release
-        uses: anzz1/action-create-release@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tag_name: ${{ needs.Generate-Tag.outputs.tag_name }}
-          prerelease: ${{ github.ref != 'refs/heads/main' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.Generate-Tag.outputs.tag_name }}
+          IS_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          NOTES="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "## 📝 Release Notes"
+            echo ""
+            git log -1 --pretty=format:%B "$GITHUB_SHA"
+            echo ""
+          } > "$NOTES"
+          FLAGS=(--target "$GITHUB_SHA" --notes-file "$NOTES")
+          if [ "$IS_MAIN" != "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          gh release create "$TAG" "${FLAGS[@]}"
