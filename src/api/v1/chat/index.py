@@ -402,8 +402,8 @@ async def _resolve_session(
 ) -> str:
     """Resolve or create a session for the request using the Session Routing Service.
     
-    When the request has to open a new session, the session start fee is held
-    against its usage hold (ledger_entry_id) just before the open. An account
+    When the request has to open a new session, the session start fee is added
+    to its usage hold (ledger_entry_id) just before the open. An account
     that cannot cover the fee gets InsufficientBalanceError and nothing opens.
     """
 
@@ -460,11 +460,11 @@ async def _resolve_session(
 
 
 async def _reserve_session_open_fee(user: User, ledger_entry_id: uuid.UUID, chat_logger) -> None:
-    """Hold the session start fee before a new session is opened for this request.
+    """Add the session start fee to the request's usage hold before a new session is opened.
     
-    No-op when the fee is disabled or waived for the account. The fee follows
-    the usage hold from here: charged when the request is billed, given back
-    when it is voided.
+    No-op when the fee is disabled or waived for the account. The fee is part
+    of the usage hold from here: charged with the tokens when the request is
+    billed, given back when the hold is voided.
     
     Raises:
         InsufficientBalanceError: the balance cannot cover the fee.
