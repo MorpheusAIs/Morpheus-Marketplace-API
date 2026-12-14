@@ -318,6 +318,23 @@ class BillingService:
         entry_fields are the usage columns stored on the ledger row
         (model, endpoint, tokens or units...). Shared by token and fixed holds.
         """
+        # A hold reserves credit, so its amount is never negative.
+        if amount < 0:
+            logger.error(
+                "Refusing a usage hold with a negative amount",
+                event_type="usage_hold_invalid_amount",
+                user_id=user_id,
+                request_id=request_id,
+                ledger_entry_id=str(ledger_entry_id),
+                estimated_cost=str(amount),
+                **(log_fields or {}),
+            )
+            return UsageHoldResponse(
+                success=False,
+                error="invalid_hold_amount",
+                estimated_cost=amount,
+            )
+        
         # FOR UPDATE: lock the balance row to prevent concurrent workers from
         # both passing the sufficiency check and creating holds that exceed
         # available funds.  The lock is held until the commit at the end.

@@ -266,7 +266,11 @@ async def list_all_models():
 
 @router.get("/models/ratedbids")
 async def get_rated_bids(
-    model_id: str = Query(..., description="The blockchain ID (hex) of the model to get rated bids for, e.g. 0x1234...")
+    model_id: str = Query(
+        ...,
+        pattern=r"^(0x)?[0-9a-fA-F]{64}$",
+        description="The blockchain ID of the model to get rated bids for: 32 bytes as hex, e.g. 0x1234...",
+    )
 ):
     """
     Get rated bids for a specific model.

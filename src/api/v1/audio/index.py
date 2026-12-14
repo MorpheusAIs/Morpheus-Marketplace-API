@@ -51,7 +51,7 @@ class AudioSpeechRequest(BaseModel):
     voice: Optional[str] = Field("af_alloy", description="Voice to use for speech generation")
     response_format: Optional[str] = Field("mp3", description="Audio format: mp3, opus, aac, flac, wav, pcm")
     speed: Optional[float] = Field(1, description="Speech speed")
-    session_id: Optional[str] = Field(None, description="Session ID (auto-created if not provided)")
+    session_id: Optional[str] = Field(None, description="Not used. The gateway assigns the session for each request.")
     model: Optional[str] = Field(None, description="Model name")
 
 @router.post(
@@ -72,7 +72,7 @@ async def create_audio_transcription(
     timestamp_granularities: Optional[str] = Form(default=None, description="Comma-separated: word, segment"),
     output_content: Optional[str] = Form(default=None, description="Output content type"),
     enable_diarization: Optional[bool] = Form(default=False, description="Enable speaker diarization"),
-    session_id: Optional[str] = Form(default=None, description="Session ID (auto-created if not provided)"),
+    session_id: Optional[str] = Form(default=None, description="Not used. The gateway assigns the session for each request."),
     model: Optional[str] = Form(default=None, description="Model name"),
     user: User = Depends(get_api_key_user),
     db_api_key: APIKey = Depends(get_current_api_key),
@@ -111,7 +111,8 @@ async def create_audio_transcription(
         
         requested_model = model
         
-        # Get or create session if not provided
+        # The gateway assigns the session; a session ID in the request is not used.
+        session_id = None
         if not session_id:
             try:
                 transcription_logger.info(
@@ -361,7 +362,8 @@ async def create_audio_speech(
     voice = request_data.voice
     response_format = request_data.response_format
     speed = request_data.speed
-    session_id = request_data.session_id
+    # The gateway assigns the session; a session ID in the request is not used.
+    session_id = None
     model = request_data.model
     
     request_id = str(uuid.uuid4())[:8]  # Generate short request ID for tracing
@@ -384,7 +386,7 @@ async def create_audio_speech(
     try:        
         requested_model = model
         
-        # Get or create session if not provided
+        # Route the request to a session
         if not session_id:
             try:
                 speech_logger.info(
