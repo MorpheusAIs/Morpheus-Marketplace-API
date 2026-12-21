@@ -36,6 +36,11 @@ if TYPE_CHECKING:
 # that fallback (disconnect) billing lines up with the original hold estimate.
 _CHARS_PER_TOKEN = 4
 
+# Token counts in a stream, in order of preference. The provider's node adds
+# usage_from_provider. On a session through a NEAR relay that node cannot read
+# the answer, so only the gateway's own node counts it, in usage_from_consumer.
+USAGE_KEYS = ("usage_from_provider", "usage_from_consumer")
+
 
 @dataclass
 class StreamingBillingParams:
@@ -61,8 +66,10 @@ class StreamingUsageAccumulator:
     model_name: Optional[str] = None
     model_id: Optional[str] = None
     endpoint: str = "/v1/chat/completions"
-    # True once the provider's authoritative usage chunk has been seen.
+    # True once a node's usage chunk has been seen (see USAGE_KEYS).
     provider_usage_seen: bool = False
+    # The USAGE_KEYS entry that the counts came from.
+    usage_source: Optional[str] = None
     # Characters of assistant content actually forwarded to the client. Used to
     # bill delivered output when the provider usage chunk never arrives (e.g. a
     # mid-stream client disconnect) instead of voiding the hold for free.
@@ -70,12 +77,27 @@ class StreamingUsageAccumulator:
     # Carry-over for SSE lines split across raw byte chunks.
     _sse_buffer: str = ""
 
-    def update_from_usage(self, usage: dict) -> None:
-        """Update accumulated tokens from provider usage dict."""
+    def update_from_usage(self, usage: dict, source: str = "usage_from_provider") -> bool:
+        """Update accumulated tokens from a node's usage dict. The provider's
+        counts are never replaced by the consumer's. Returns whether they were taken."""
+        if self.usage_source == "usage_from_provider" and source != self.usage_source:
+            return False
         self.tokens_input = usage.get("prompt_tokens", self.tokens_input)
         self.tokens_output = usage.get("completion_tokens", self.tokens_output)
         self.tokens_total = usage.get("total_tokens", self.tokens_input + self.tokens_output)
         self.provider_usage_seen = True
+        self.usage_source = source
+        return True
+
+    def note_usage_chunk(self, chunk_bytes: bytes) -> Optional[str]:
+        """Take the token counts of an SSE chunk. Returns their USAGE_KEYS source
+        if they were taken."""
+        for key in USAGE_KEYS:
+            if key.encode() in chunk_bytes:
+                usage = parse_sse_usage(chunk_bytes, key)
+                if usage and self.update_from_usage(usage, key):
+                    return key
+        return None
 
     def note_delivered_chunk(self, chunk_bytes: bytes) -> None:
         """Measure assistant content forwarded to the client for fallback billing.
@@ -132,9 +154,9 @@ class StreamResult:
     needs_failover: bool = False   # provider became unavailable pre-first-token
 
 
-def parse_sse_usage(chunk_bytes: bytes) -> Optional[Dict[str, Any]]:
+def parse_sse_usage(chunk_bytes: bytes, key: str = "usage_from_provider") -> Optional[Dict[str, Any]]:
     """
-    Parse SSE chunk to extract usage_from_provider data.
+    Parse SSE chunk to extract usage data under key (one of USAGE_KEYS).
 
     Provider typically sends usage in the final chunk with format:
         data: {"usage_from_provider": {"prompt_tokens": X, "completion_tokens": Y, "total_tokens": Z}}
@@ -154,8 +176,8 @@ def parse_sse_usage(chunk_bytes: bytes) -> Optional[Dict[str, Any]]:
                 continue
 
             data = json.loads(json_str)
-            if "usage_from_provider" in data:
-                return data["usage_from_provider"]
+            if key in data:
+                return data[key]
 
     except (json.JSONDecodeError, UnicodeDecodeError):
         pass
@@ -195,8 +217,8 @@ async def _finalize_streaming_billing(
 ) -> None:
     """Finalize billing after a stream ends and record token usage for rate limiting.
 
-    When the provider sent its authoritative usage chunk we bill those counts.
-    When it did not (e.g. the client disconnected mid-stream), we fall back to
+    When a node sent its usage counts (see USAGE_KEYS) we bill those counts.
+    When none did (e.g. the client disconnected mid-stream), we fall back to
     the output measured from delivered content plus the request's input estimate,
     so delivered inference is billed rather than voided.
     """
@@ -229,6 +251,7 @@ async def _finalize_streaming_billing(
                 amount_total=str(response.amount_total),
                 partial=partial,
                 provider_usage_seen=accumulator.provider_usage_seen,
+                usage_source=accumulator.usage_source,
                 event_type="streaming_billing_finalized",
             )
 
@@ -609,16 +632,15 @@ async def _process_stream_request(
                     # disconnect can still be billed for what was streamed.
                     accumulator.note_delivered_chunk(chunk_bytes)
 
-                if accumulator and b"usage_from_provider" in chunk_bytes:
-                    usage = parse_sse_usage(chunk_bytes)
-                    if usage:
-                        accumulator.update_from_usage(usage)
-                        logger.debug(
-                            "Extracted usage from stream",
-                            tokens_input=accumulator.tokens_input,
-                            tokens_output=accumulator.tokens_output,
-                            event_type="stream_usage_extracted",
-                        )
+                usage_source = accumulator.note_usage_chunk(chunk_bytes) if accumulator else None
+                if usage_source:
+                    logger.debug(
+                        "Extracted usage from stream",
+                        tokens_input=accumulator.tokens_input,
+                        tokens_output=accumulator.tokens_output,
+                        usage_source=usage_source,
+                        event_type="stream_usage_extracted",
+                    )
 
                 if chunk_count <= 2:
                     try:
