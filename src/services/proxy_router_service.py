@@ -779,6 +779,7 @@ async def openSessionByBid(
             f"blockchain/bids/{bid_id}/session",
             headers={"Content-Type": "application/json"},
             json_data={"sessionDuration": session_duration},
+            timeout=settings.PROXY_ROUTER_SESSION_OPEN_TIMEOUT,
             max_retries=3,
         )
         result = response.json()

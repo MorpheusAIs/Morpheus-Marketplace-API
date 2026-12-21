@@ -107,9 +107,10 @@ _SHUTDOWN_CANCEL_SECONDS = 3.0
 REFRESH_MIN_INTERVAL_SECONDS = 3.0
 _REFRESH_MARKS_LIMIT = 10_000
 
-# Worst case of one openSessionByBid (_execute_request: 120 s timeout, 3
-# tries) and of the EndsAt read-back after the open (getSessionStatus: 2 tries)
-_SESSION_OPEN_SECONDS = 3 * 120
+# Worst case of one openSessionByBid (3 tries of
+# PROXY_ROUTER_SESSION_OPEN_TIMEOUT) and of the EndsAt read-back after the open
+# (getSessionStatus: 2 tries of 120 s)
+_SESSION_OPEN_SECONDS = 3 * settings.PROXY_ROUTER_SESSION_OPEN_TIMEOUT
 _SESSION_STATUS_READ_SECONDS = 2 * 120
 # Room for the wallet throttle queue and the row writes between the stages
 PENDING_MARGIN_SECONDS = 300

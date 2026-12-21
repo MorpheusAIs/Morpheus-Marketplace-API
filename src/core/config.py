@@ -188,6 +188,9 @@ class Settings(BaseSettings):
     PROXY_ROUTER_PASSWORD: str = Field(default=os.getenv("PROXY_ROUTER_PASSWORD", ""))
     PROXY_ROUTER_CHAT_TIMEOUT: float = Field(default=float(os.getenv("PROXY_ROUTER_CHAT_TIMEOUT", "300.0")))
     PROXY_ROUTER_STREAM_TIMEOUT: float = Field(default=float(os.getenv("PROXY_ROUTER_STREAM_TIMEOUT", "300.0")))
+    # Opening a session on a bid. The node verifies the provider's TEE first:
+    # for a NEAR AI model the first check in an hour can take up to 3 minutes.
+    PROXY_ROUTER_SESSION_OPEN_TIMEOUT: float = Field(default=float(os.getenv("PROXY_ROUTER_SESSION_OPEN_TIMEOUT", "300.0")))
     # Video job submit (POST v1/video/jobs) is sent once; the node itself
     # retries the provider (about 2 x 60 s plus TEE attestation worst case).
     PROXY_ROUTER_VIDEO_SUBMIT_TIMEOUT: float = Field(default=float(os.getenv("PROXY_ROUTER_VIDEO_SUBMIT_TIMEOUT", "300.0")))
